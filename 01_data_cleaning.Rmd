@@ -1,0 +1,178 @@
+---
+title: "Step 1. NHANES data cleaning and cohort construction"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Study settings
+
+```{r s1-settings}
+raw_dir <- "data"
+out_dir <- "derived"
+years <- seq(2001L, 2013L, by = 2L)
+validation_start <- 2007L
+min_age <- 20L
+age_cap <- 80L
+horizon <- 60L
+zero_month <- 0.5
+
+stopifnot(dir.exists(raw_dir), validation_start %in% years,
+          min_age < age_cap, zero_month > 0, zero_month < 1)
+
+sbp_cols <- paste0("BPXSY", 1:4)
+fields <- list(
+  DEMO = c("SDDSRVYR", "RIDAGEYR", "RIAGENDR", "RIDSTATR",
+           "WTMEC2YR", "SDMVSTRA", "SDMVPSU"),
+  BMX = "BMXBMI",
+  BPX = sbp_cols,
+  SMQ = c("SMQ020", "SMQ040")
+)
+```
+
+## 2. Read and link survey cycles
+
+```{r s1-linkage}
+read_mort <- function(path) {
+  lines <- readLines(path, warn = FALSE)
+  stopifnot(length(lines) > 0, all(nchar(lines) %in% 46:48))
+
+  # NCHS 2019 public-use NHANES fixed-width positions.
+  field <- function(first, last = first) {
+    x <- trimws(substr(lines, first, last))
+    x[x %in% c("", ".")] <- NA_character_
+    stopifnot(all(is.na(x) | grepl("^[0-9]+$", x)))
+    as.integer(x)
+  }
+
+  data.frame(SEQN = field(1, 5), ELIGSTAT = field(15),
+             MORTSTAT = field(16), PERMTH_EXM = field(46, 48))
+}
+
+read_cycle <- function(year) {
+  index <- (year - 1999L) %/% 2L + 1L
+  suffix <- LETTERS[index]
+  parts <- lapply(names(fields), function(module) {
+    path <- file.path(raw_dir, sprintf("%s_%s.xpt", module, suffix))
+    x <- foreign::read.xport(path)
+    x[c("SEQN", fields[[module]])]
+  })
+  names(parts) <- names(fields)
+  mort_file <- sprintf("NHANES_%d_%d_MORT_2019_PUBLIC.dat", year, year + 1L)
+  parts$MORT <- read_mort(file.path(raw_dir, mort_file))
+
+  d <- parts$DEMO
+  for (x in parts) {
+    stopifnot(!anyNA(x$SEQN), !anyDuplicated(x$SEQN),
+              all(x$SEQN %in% d$SEQN))
+  }
+  examined <- d$SEQN[d$RIDSTATR == 2]
+  stopifnot(all(d$SDDSRVYR == index),
+            setequal(parts$MORT$SEQN, d$SEQN),
+            setequal(parts$BMX$SEQN, examined),
+            setequal(parts$BPX$SEQN, examined),
+            all(d$SEQN[d$RIDAGEYR >= min_age] %in% parts$SMQ$SEQN))
+
+  for (x in parts[-1]) {
+    d <- merge(d, x, by = "SEQN", all.x = TRUE, sort = FALSE)
+  }
+  d$cycle <- year
+  d
+}
+
+raw <- do.call(rbind, lapply(years, read_cycle))
+stopifnot(!anyDuplicated(raw$SEQN),
+          all(raw$RIAGENDR %in% 1:2), all(raw$RIDSTATR %in% 1:2),
+          all(raw$ELIGSTAT %in% 1:3),
+          all(raw$MORTSTAT %in% c(0, 1, NA)),
+          all(raw$SMQ020 %in% c(1, 2, 7, 9, NA)),
+          all(raw$SMQ040 %in% c(1, 2, 3, 7, 9, NA)))
+```
+
+## 3. Define eligibility and follow-up
+
+```{r s1-eligibility}
+raw$split <- ifelse(raw$cycle < validation_start, "development", "validation")
+n_cycles <- table(ifelse(years < validation_start, "development", "validation"))
+raw$weight <- raw$WTMEC2YR / as.numeric(n_cycles[raw$split])
+
+mec <- with(raw, RIDSTATR == 2 & is.finite(weight) & weight > 0)
+adult <- with(raw, !is.na(RIDAGEYR) & RIDAGEYR >= min_age)
+linked <- adult & mec & raw$ELIGSTAT == 1
+valid <- with(raw, linked & !is.na(MORTSTAT) &
+                !is.na(PERMTH_EXM) & PERMTH_EXM >= 0)
+short <- with(raw, valid & MORTSTAT == 0 & PERMTH_EXM < horizon)
+eligible <- valid & !short
+
+flow <- aggregate(
+  data.frame(total = rep(1L, nrow(raw)), adult, examined = adult & mec,
+             linked, valid, short, eligible),
+  by = raw[c("split", "cycle")], FUN = sum
+)
+print(flow, row.names = FALSE)
+
+# Preserve the full examined sample for survey domain analysis.
+design <- raw[mec, c("SEQN", "cycle", "split", "SDMVSTRA", "SDMVPSU", "weight")]
+design$in_cohort <- eligible[mec]
+stopifnot(!anyNA(design))
+```
+
+## 4. Construct predictors and outcomes
+
+```{r s1-variables}
+d <- raw[valid, ]
+bp <- as.matrix(d[sbp_cols])
+stopifnot(all(bp > 0, na.rm = TRUE), all(d$BMXBMI > 0, na.rm = TRUE))
+
+d$age <- pmin(d$RIDAGEYR, age_cap)
+d$sex <- factor(d$RIAGENDR, levels = c(1, 2), labels = c("Male", "Female"))
+d$bmi <- d$BMXBMI
+d$n_sbp <- rowSums(!is.na(bp))
+d$sbp <- rowMeans(bp, na.rm = TRUE)
+d$sbp[d$n_sbp == 0] <- NA_real_
+
+# Respect the smoking questionnaire skip pattern.
+smoking <- rep(NA_character_, nrow(d))
+smoking[d$SMQ020 %in% 2] <- "Never"
+smoking[d$SMQ020 %in% 1 & d$SMQ040 %in% 3] <- "Former"
+smoking[d$SMQ020 %in% 1 & d$SMQ040 %in% 1:2] <- "Current"
+d$smoking <- factor(smoking, levels = c("Never", "Former", "Current"))
+
+predictors <- c("age", "sex", "bmi", "sbp", "smoking")
+d$complete_case <- complete.cases(d[predictors])
+d$death_5y <- as.integer(d$MORTSTAT == 1 & d$PERMTH_EXM <= horizon)
+d$death_5y[short[valid]] <- NA_integer_
+d$time_months <- pmin(d$PERMTH_EXM, horizon)
+d$time_cox <- ifelse(d$time_months == 0, zero_month, d$time_months)
+
+short_followup <- d[is.na(d$death_5y), ]
+cohort <- d[!is.na(d$death_5y), ]
+```
+
+## 5. Validate and save
+
+```{r s1-save}
+stopifnot(nrow(cohort) == sum(flow$eligible),
+          nrow(short_followup) == sum(flow$short),
+          !anyDuplicated(cohort$SEQN),
+          setequal(cohort$SEQN, design$SEQN[design$in_cohort]),
+          all(cohort$time_cox > 0 & cohort$time_cox <= horizon),
+          all(cohort$time_months[cohort$death_5y == 0] == horizon),
+          all(short_followup$MORTSTAT == 0 & short_followup$PERMTH_EXM < horizon))
+
+counts <- aggregate(
+  data.frame(n = rep(1L, nrow(cohort)), deaths = cohort$death_5y,
+             complete = cohort$complete_case,
+             complete_deaths = cohort$complete_case & cohort$death_5y == 1),
+  by = cohort[c("split", "sex")], FUN = sum
+)
+print(counts, row.names = FALSE)
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+saveRDS(list(cohort = cohort, short_followup = short_followup,
+             design = design, flow = flow, counts = counts,
+             predictors = predictors, horizon = horizon),
+        file.path(out_dir, "01_cohort.rds"))
+```
