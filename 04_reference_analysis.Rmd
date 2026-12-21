@@ -1,0 +1,175 @@
+---
+title: "Step 4. Reference screening analysis"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Validation cohort
+
+```{r s4-input}
+path <- "derived"
+s1 <- readRDS(file.path(path, "01_cohort.rds"))
+s3 <- readRDS(file.path(path, "03_validation.rds"))
+v <- s3$validation
+frame <- subset(s1$design, split == "validation")
+ref <- subset(s1$cohort, split == "validation")
+
+capacity <- 0.20
+B <- 5000L
+level <- 0.95
+seed <- 20261221L
+
+stopifnot(
+  capacity > 0, capacity < 1, B > 1, level > 0, level < 1,
+  s1$horizon == s3$horizon, !anyDuplicated(v$SEQN),
+  !anyDuplicated(frame$SEQN), setequal(v$SEQN, ref$SEQN),
+  setequal(v$SEQN, frame$SEQN[frame$in_cohort]),
+  all(v$risk_5y > 0 & v$risk_5y < 1),
+  all(is.finite(v$weight) & v$weight > 0),
+  all(v$sex %in% c("Female", "Male")), all(v$death_5y %in% 0:1)
+)
+j <- match(v$SEQN, ref$SEQN)
+for (k in intersect(names(v), names(ref))) {
+  stopifnot(identical(v[[k]], ref[[k]][j]))
+}
+```
+
+## 2. Common weighted screening threshold
+
+```{r s4-screen}
+# Rank once. Resolve ties by ascending SEQN.
+ord <- order(-v$risk_5y, v$SEQN)
+x <- v[ord, ]
+w <- x$weight
+female <- x$sex == "Female"
+death <- x$death_5y == 1
+g <- list(All = rep(TRUE, nrow(x)), Female = female, Male = !female)
+
+# Descending equivalent of the inverse weighted CDF at 1 - capacity.
+boundary <- function(w) which(cumsum(w) > capacity * sum(w))[1L]
+last <- boundary(w)
+cutoff <- x$risk_5y[last]
+selected <- seq_len(nrow(x)) <= last
+v$selected <- FALSE
+v$selected[ord] <- selected
+
+stopifnot(
+  all(selected[x$risk_5y > cutoff]),
+  !any(selected[x$risk_5y < cutoff]),
+  sum(w[selected]) - w[last] <= capacity * sum(w) + 1e-8,
+  sum(w[selected]) >= capacity * sum(w)
+)
+
+estimate <- function(w, k) {
+  a <- seq_along(w) <= k
+  rate <- function(i) sum(w[i & a]) / sum(w[i])
+  sel <- vapply(g, rate, numeric(1))
+  se <- vapply(g, function(i) rate(i & death), numeric(1))
+  c(cutoff = x$risk_5y[k], setNames(sel, paste0("selection_", names(g))),
+    setNames(se, paste0("sensitivity_", names(g))),
+    gap = unname(se["Female"] - se["Male"]))
+}
+point <- estimate(w, last)
+
+counts <- do.call(rbind, lapply(names(g), function(label) {
+  i <- g[[label]]
+  data.frame(group = label, n = sum(i), selected = sum(i & selected),
+             deaths = sum(i & death), detected = sum(i & death & selected),
+             missed = sum(i & death & !selected))
+}))
+counts$crude_sensitivity <- counts$detected / counts$deaths
+knitr::kable(counts, digits = 5)
+```
+
+## 3. Risk distribution and event support
+
+```{r s4-support}
+risk_summary <- do.call(rbind, lapply(names(g), function(label) {
+  i <- g[[label]]
+  r <- x$risk_5y[i]
+  z <- w[i]
+  q <- function(p) r[which(cumsum(z) > (1 - p) * sum(z))[1L]]
+  data.frame(group = label, mean = weighted.mean(r, z),
+             median = q(.50), p80 = q(.80), p90 = q(.90), p95 = q(.95))
+}))
+
+events <- subset(v, death_5y == 1)
+cells <- split(events, list(events$sex, events$selected), drop = TRUE)
+support <- do.call(rbind, lapply(cells, function(z) {
+  a <- z$weight
+  data.frame(sex = z$sex[1], selected = z$selected[1], deaths = nrow(z),
+             mean_weight = mean(a), weighted_deaths = sum(a),
+             kish_ess = sum(a)^2 / sum(a^2))
+}))
+rownames(support) <- NULL
+knitr::kable(risk_summary, digits = 5)
+knitr::kable(support, digits = 2)
+```
+
+## 4. Stratified rescaled PSU bootstrap
+
+```{r s4-bootstrap}
+# Sample n_h - 1 PSUs with replacement within each stratum.
+psu <- function(d) paste(d$SDMVSTRA, d$SDMVPSU, sep = "_")
+units <- unique(frame[c("SDMVSTRA", "SDMVPSU")])
+units <- units[order(units$SDMVSTRA, units$SDMVPSU), ]
+index <- match(psu(x), psu(units))
+strata <- split(seq_len(nrow(units)), units$SDMVSTRA)
+stopifnot(!anyNA(index), all(lengths(strata) >= 2L),
+          setequal(psu(x), psu(units)))
+
+set.seed(seed, kind = "Mersenne-Twister")
+mult <- matrix(0, nrow(units), B)
+for (h in strata) {
+  m <- length(h)
+  mult[h, ] <- rmultinom(B, m - 1L, rep(1, m)) * m / (m - 1L)
+}
+
+# Keep the model fixed and re-estimate one shared threshold per replicate.
+boot <- t(vapply(seq_len(B), function(b) {
+  wb <- w * mult[index, b]
+  estimate(wb, boundary(wb))
+}, point))
+
+stopifnot(
+  all(is.finite(boot)),
+  all(abs(boot[, "gap"] - (boot[, "sensitivity_Female"] -
+                          boot[, "sensitivity_Male"])) < 1e-12)
+)
+
+df <- nrow(units) - length(strata)
+se <- apply(boot, 2, sd)
+crit <- qt((1 + level) / 2, df)
+ci <- data.frame(metric = names(point), estimate = point, se = se,
+                 lower = point - crit * se, upper = point + crit * se,
+                 row.names = NULL)
+ci <- subset(ci, metric != "selection_All")
+knitr::kable(ci, digits = 6)
+```
+
+## 5. Save the reference cohort
+
+```{r s4-save}
+stopifnot(
+  identical(v$SEQN, s3$validation$SEQN),
+  identical(v$risk_5y, s3$validation$risk_5y),
+  all(counts$deaths == counts$detected + counts$missed),
+  sum(support$deaths) == sum(v$death_5y)
+)
+
+screening <- data.frame(target = capacity, achieved = point[["selection_All"]],
+                        cutoff = cutoff, at_cutoff = sum(x$risk_5y == cutoff),
+                        selected = sum(v$selected))
+knitr::kable(screening, digits = 8)
+
+saveRDS(list(
+  validation = v, horizon = s3$horizon, screening = screening,
+  reference = point, counts = counts, ci = ci, risk_summary = risk_summary,
+  support = support, bootstrap = boot,
+  settings = list(B = B, seed = seed, level = level, df = df,
+                  tie_rule = "Ascending SEQN within equal risk")
+), file.path(path, "04_reference.rds"))
+```
