@@ -1,0 +1,325 @@
+---
+title: "Step 5. Monte Carlo simulation pilot"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Design
+
+```{r s5-settings}
+library(survival)
+path <- "derived"
+dir.create(path, showWarnings = FALSE)
+cfg <- list(n = 5000L, reps = 200L, tau = 5, cap = .20, mort = .08,
+            male = .55, gaps = c(0, .05), shape = 1.3, seed = 20261221L,
+            formal = 2000L, boot = 199L, level = .95)
+sc <- data.frame(
+  scenario = c("S0","S1","S2","S3a","S3b","S3c","S3d","S3e","S4"),
+  pM = c(0,.2,.1,rep(.2,6)), pF = c(0,.2,.3,rep(.2,6)),
+  gM = c(0,0,0,-.5,-1,0,1,1,-.5),
+  gF = c(0,0,0,.5,1,1,0,-1,.5),
+  uT = c(rep(0,8),.7), uC = c(rep(0,8),.7)
+)
+```
+
+## 2. Population targets and calibration
+
+```{r s5-calibration}
+# Split normal quadrature at the population selection threshold.
+grid_normal <- function(cap, n = 48L) {
+  i <- seq_len(n - 1L)
+  J <- matrix(0, n, n)
+  J[cbind(i, i + 1L)] <- i / sqrt(4 * i^2 - 1)
+  e <- eigen(J + t(J), symmetric = TRUE)
+  rule <- function(a, b) {
+    x <- (a + b + (b - a) * e$values) / 2
+    data.frame(x = x, w = (b - a) * e$vectors[1, ]^2 * dnorm(x))
+  }
+  q <- qnorm(1 - cap)
+  z <- rbind(rule(-9, q), rule(q, 9))
+  u <- rule(-9, 9)
+  j <- expand.grid(s = seq_len(nrow(z)), u = seq_len(nrow(u)))
+  data.frame(S = z$x[j$s], U = u$x[j$u], A = z$x[j$s] >= q,
+             w = z$w[j$s] * u$w[j$u])
+}
+
+root <- function(f, lo = -18, hi = 5) uniroot(f, c(lo, hi), tol = 1e-11)$root
+prob <- function(h) -expm1(-h)
+
+calibrate <- function(cfg, sc, nquad = 48L) {
+  z <- grid_normal(cfg$cap, nquad)
+  stopifnot(abs(sum(z$w) - 1) < 1e-10, abs(sum(z$w*z$A) - cfg$cap) < 1e-10)
+  E <- function(x) sum(z$w * x)
+
+  event <- function(target, u) {
+    intercept <- function(b) root(function(a)
+      E(prob(exp(a + b*z$S + u*z$U))) - cfg$mort)
+    b <- root(function(b) {
+      p <- prob(exp(intercept(b) + b*z$S + u*z$U))
+      E(z$A*p) / E(p) - target
+    }, -1, 4)
+    c(a = intercept(b), b = b)
+  }
+
+  one <- function(gap, j) {
+    s <- sc[j, ]
+    M <- event(cfg$male, s$uT)
+    F <- event(cfg$male + gap, s$uT)
+    hm <- exp(M[1] + M[2]*z$S + s$uT*z$U)
+    hf <- exp(F[1] + F[2]*z$S + s$uT*z$U)
+    # Equal Weibull shapes give closed-form competing event probabilities.
+    calc <- function(h, g, a) {
+      c0 <- exp(a + g*z$S + s$uC*z$U)
+      joint <- prob(h + c0) / (h + c0)
+      d <- prob(h)
+      o <- h * joint
+      c(mort = E(d), se = E(z$A*d)/E(d), cens = E(c0*joint),
+        naive = E(z$A*o)/E(o), r1 = E(z$A*o)/E(z$A*d),
+        r0 = E((1-z$A)*o)/E((1-z$A)*d))
+    }
+    ca <- function(h, g, p) {
+      if (p == 0) return(-Inf)
+      root(function(a) calc(h, g, a)["cens"] - p)
+    }
+    if (s$scenario == "S1") {
+      cm <- cf <- root(function(a)
+        (calc(hm, 0, a)["cens"] + calc(hf, 0, a)["cens"])/2 - s$pM)
+    } else {
+      cm <- ca(hm, s$gM, s$pM)
+      cf <- ca(hf, s$gF, s$pF)
+    }
+    m <- calc(hm, s$gM, cm)
+    f <- calc(hf, s$gF, cf)
+    R <- (f["r1"]/f["r0"]) / (m["r1"]/m["r0"])
+    critical <- exp(qlogis(m["se"]) - qlogis(f["se"]))
+    stopifnot(max(abs(c(m["mort"], f["mort"]) - cfg$mort)) < 1e-8,
+              abs(m["se"] - cfg$male) < 1e-8,
+              abs(f["se"] - m["se"] - gap) < 1e-8,
+              abs(qlogis(f["naive"])-qlogis(m["naive"])-log(R/critical)) < 1e-8)
+    if (s$scenario == "S1") {
+      stopifnot(abs((m["cens"] + f["cens"])/2 - s$pM) < 1e-8)
+    } else {
+      stopifnot(max(abs(c(m["cens"] - s$pM, f["cens"] - s$pF))) < 1e-8)
+    }
+    data.frame(gap, s, aM=M[1], bM=M[2], aF=F[1], bF=F[2], cm, cf,
+               cenM=m["cens"], cenF=f["cens"], naive=f["naive"]-m["naive"],
+               r1M=m["r1"], r0M=m["r0"], r1F=f["r1"], r0F=f["r0"],
+               R, critical, row.names = NULL)
+  }
+  out <- do.call(rbind, lapply(cfg$gaps, function(g)
+    do.call(rbind, lapply(seq_len(nrow(sc)), function(j) one(g, j)))))
+  rownames(out) <- NULL
+  out
+}
+
+par_grid <- calibrate(cfg, sc)
+population <- par_grid[c("scenario","gap","cenM","cenF","naive","R","critical")]
+names(population)[c(2,5)] <- c("truth_pp","naive_pp")
+population[c(2,5)] <- 100 * population[c(2,5)]
+knitr::kable(population, digits = 5)
+```
+
+## 3. Paired full and censored outcomes
+
+```{r s5-generate}
+generate <- function(p, cfg, n = cfg$n) {
+  G <- rbinom(n, 1, .5)
+  S <- rnorm(n)
+  U <- rnorm(n)
+  ht <- exp(ifelse(G == 1, p$aF + p$bF*S, p$aM + p$bM*S) + p$uT*U)
+  hc <- exp(ifelse(G == 1, p$cf + p$gF*S, p$cm + p$gM*S) + p$uC*U)
+  T <- cfg$tau * (rexp(n)/ht)^(1/cfg$shape)
+  C <- cfg$tau * (rexp(n)/hc)^(1/cfg$shape)
+  data.frame(G, S, time = pmin(T, C, cfg$tau), L = as.integer(C < pmin(T, cfg$tau)),
+             O = T <= pmin(C, cfg$tau), D = T <= cfg$tau, hc)
+}
+
+screen <- function(d, cap) {
+  k <- round(nrow(d) * cap)
+  d$A <- integer(nrow(d))
+  d$A[order(-d$S, seq_len(nrow(d)))[seq_len(k)]] <- 1L
+  d[order(d$time, -d$L), ]
+}
+```
+
+## 4. Sensitivity estimators
+
+M1 uses observed deaths. M2 and M3 estimate censoring survival within groups and within group-by-selection strata. M4 fits a Cox censoring model with a group-by-score interaction. M5 uses the true conditional censoring survival.
+
+```{r s5-estimate}
+# Data are sorted by time. Use survival immediately before each death.
+km_weight <- function(d, strata, i) {
+  w <- numeric(nrow(d))
+  for (j in split(seq_len(nrow(d)), strata)) {
+    first <- match(d$time[j], d$time[j])
+    surv <- cumprod(1 - d$L[j]/rev(seq_along(j)))
+    w[j] <- 1/c(1, surv)[first]
+  }
+  w[i]
+}
+
+cox_weight <- function(d, i) {
+  x <- cbind(G = d$G, S = d$S, GS = d$G*d$S)
+  fit <- coxph.fit(x, Surv(d$time, d$L), strata = NULL, offset = NULL,
+                   init = NULL, control = coxph.control(eps = 1e-11), weights = NULL,
+                   method = "breslow", rownames = NULL, resid = FALSE)
+  if (anyNA(fit$coefficients)) stop("Singular censoring model")
+  rr <- exp(fit$linear.predictors)
+  risk <- rev(cumsum(rev(rr)))
+  first <- match(d$time, d$time)
+  H <- c(0, cumsum(d$L/risk[first]))[first[i]]
+  exp(H * rr[i])
+}
+
+estimate <- function(d, cfg) {
+  d <- screen(d, cfg$cap)
+  i <- which(d$O)
+  W <- matrix(1, length(i), 5, dimnames = list(NULL, paste0("M", 1:5)))
+  issue <- rep("", ncol(W))
+  if (any(d$L == 1)) {
+    W[, 2] <- km_weight(d, d$G, i)
+    W[, 3] <- km_weight(d, d$G + 2*d$A, i)
+    cw <- tryCatch(cox_weight(d, i), warning = conditionMessage, error = conditionMessage)
+    if (is.character(cw)) {
+      issue[4] <- cw
+      cw <- NA_real_
+    }
+    W[, 4] <- cw
+  }
+  W[, 5] <- exp(d$hc[i] * (d$time[i]/cfg$tau)^cfg$shape)
+  f <- d$G == 1
+  stats <- function(j) {
+    w <- W[j, , drop = FALSE]
+    den <- colSums(w)
+    list(se = colSums(w * d$A[i[j]])/den, ess = den^2/colSums(w^2))
+  }
+  F <- stats(f[i])
+  M <- stats(!f[i])
+  fullF <- mean(d$A[f & d$D])
+  fullM <- mean(d$A[!f & d$D])
+  bad <- !is.finite(F$se - M$se) | !is.finite(F$ess + M$ess)
+  issue[bad & issue == ""] <- "Invalid weights or empty death stratum"
+  q <- function(x) if (length(x) && all(is.finite(x))) quantile(x, .99) else NA_real_
+  data.frame(method = colnames(W), fullF, fullM, full = fullF - fullM,
+             seF = F$se, seM = M$se, est = F$se - M$se,
+             mort = mean(d$D), cenF = mean(d$L[f]), cenM = mean(d$L[!f]),
+             nF = sum(f[i]), nM = sum(!f[i]), essF = F$ess, essM = M$ess,
+             p99 = apply(W, 2, q), max_w = apply(W, 2, max),
+             issue, row.names = NULL)
+}
+```
+
+## 5. Monte Carlo runs
+
+```{r s5-runs}
+run_pilot <- function(cfg, par_grid) {
+  one <- function(j) {
+    p <- par_grid[j, ]
+    # Common random numbers across designs, independent draws across repetitions.
+    set.seed(cfg$seed)
+    x <- do.call(rbind, lapply(seq_len(cfg$reps), function(b) {
+      a <- estimate(generate(p, cfg), cfg)
+      a$rep_id <- b
+      a
+    }))
+    data.frame(scenario = p$scenario, gap = p$gap, x)
+  }
+  do.call(rbind, lapply(seq_len(nrow(par_grid)), one))
+}
+elapsed <- system.time(raw <- run_pilot(cfg, par_grid))[["elapsed"]]
+s0 <- subset(raw, scenario == "S0")
+stopifnot(nrow(raw) == nrow(par_grid)*cfg$reps*5L,
+          all(s0$issue == ""), max(abs(s0$est - s0$full)) < 1e-12)
+```
+
+## 6. Pilot estimates
+
+Gaps, errors and their standard errors are in percentage points. Rates and probabilities are proportions. Directional outcomes use strict signs and unconditional paired denominators. ESS refers to weighted observed deaths.
+
+```{r s5-summary}
+design <- aggregate(cbind(mort, cenM, cenF, fullM, fullF, full) ~ scenario + gap,
+                    subset(raw, method == "M1"), mean)
+design$truth_pp <- 100 * design$gap
+design$full_pp <- 100 * design$full
+knitr::kable(design[c("scenario","truth_pp","mort","cenM","cenF","fullM","fullF","full_pp")],
+             digits = 4)
+
+summarise_cell <- function(x) {
+  g <- x$gap[1]
+  z <- x[x$issue == "" & is.finite(x$full), ]
+  n <- nrow(z)
+  if (!n) stop("No valid pairs in a design cell")
+  e <- 100 * (z$est - g)
+  h <- 100 * (z$est - z$full)
+  rev <- if (g != 0) mean(z$est * g < 0) else NA_real_
+  induced <- recovery <- NA_real_
+  if (g != 0) {
+    induced <- mean(z$full*g > 0 & z$est*g < 0)
+    recovery <- mean(z$full*g < 0 & z$est*g > 0)
+  }
+  data.frame(scenario = x$scenario[1], truth_pp = 100*g, method = x$method[1],
+             valid = n, failure = 1 - n/nrow(x), mean_pp = 100*mean(z$est),
+             bias = mean(e), rmse = sqrt(mean(e^2)), emp_sd = sd(e),
+             mcse = sd(e)/sqrt(n), paired_change = mean(h), paired_mcse = sd(h)/sqrt(n),
+             reversal = rev, rev_mcse = sqrt(rev*(1-rev)/n),
+             induced, recovery, essF = median(z$essF), essM = median(z$essM),
+             min_ess = min(z$essF, z$essM), median_p99 = median(z$p99),
+             peak = max(z$max_w))
+}
+cells <- split(raw, list(raw$method, raw$scenario, raw$gap), drop = TRUE)
+performance <- do.call(rbind, lapply(cells, summarise_cell))
+rownames(performance) <- NULL
+keys <- c("scenario","truth_pp","method")
+knitr::kable(performance[c(keys,"mean_pp","bias","rmse","emp_sd","mcse",
+                          "paired_change","paired_mcse")], digits = 3)
+```
+
+### Directional errors
+
+```{r s5-direction}
+knitr::kable(subset(performance, truth_pp != 0)[c(keys,"reversal","rev_mcse",
+                                                 "induced","recovery")], digits = 4)
+```
+
+### Weight stability
+
+```{r s5-weights}
+knitr::kable(performance[c(keys,"valid","failure","essF","essM","min_ess",
+                          "median_p99","peak")], digits = 3)
+```
+
+## 7. Bootstrap timing and export
+
+Each timing run uses one fresh data set. Resampling repeats selection and censoring model fitting. Timing runs do not estimate coverage.
+
+```{r s5-timing}
+benchmark <- function(p, cfg) {
+  d <- generate(p, cfg)
+  sec <- system.time({
+    b <- replicate(cfg$boot, {
+      j <- sample.int(nrow(d), replace = TRUE)
+      ans <- estimate(d[j, ], cfg)
+      ifelse(ans$issue == "", ans$est, NA_real_)
+    })
+  })[["elapsed"]]
+  data.frame(scenario = p$scenario, truth_pp = 100*p$gap, boot = cfg$boot,
+             failures = sum(!is.finite(b)), seconds = sec,
+             hours_per_cell = sec*cfg$formal/3600)
+}
+set.seed(cfg$seed + 1L)
+idx <- which(par_grid$scenario %in% c("S3b", "S4"))
+timing <- do.call(rbind, lapply(idx, function(j) benchmark(par_grid[j, ], cfg)))
+cost <- data.frame(pilot_seconds = elapsed,
+                   formal_minutes = elapsed*cfg$formal/cfg$reps/60,
+                   max_prob_mcse = .5/sqrt(cfg$formal),
+                   projected_bias_mcse_pp = max(performance$emp_sd)/sqrt(cfg$formal))
+knitr::kable(cost, digits = 4)
+knitr::kable(timing, digits = 3)
+pilot <- list(cfg = cfg, scenarios = sc, parameters = par_grid, design = design,
+              raw = raw, performance = performance, cost = cost,
+              timing = timing, session = sessionInfo())
+saveRDS(pilot, file.path(path, "05_pilot.rds"))
+```

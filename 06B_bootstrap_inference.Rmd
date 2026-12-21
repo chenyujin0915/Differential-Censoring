@@ -1,0 +1,344 @@
+---
+title: "Step 6B. Bootstrap inference"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Paired simulation samples
+
+```{r s6b-design}
+library(parallel)
+library(survival)
+path <- "derived"
+a <- readRDS(file.path(path, "06A_simulation_main.rds"))
+cfg <- a$cfg
+B <- 499L
+scenarios <- c("S1", "S3b", "S4")
+grid <- subset(a$parameters, scenario %in% scenarios)
+streams <- a$streams
+eval(parse(text = a$engine))
+methods6 <- sort(unique(a$raw$method))
+ids <- seq_len(cfg$reps)
+probs <- c(1 - cfg$level, 1 + cfg$level)/2
+stopifnot(length(streams) == length(ids), B > 1L,
+          nrow(grid) == length(scenarios)*length(cfg$gaps),
+          !anyDuplicated(grid[c("scenario","gap")]),
+          identical(methods6, paste0("M", 1:5)))
+
+reference <- lapply(seq_len(nrow(grid)), function(j) {
+  x <- subset(a$raw, scenario == grid$scenario[j] & gap == grid$gap[j])
+  x <- x[order(x$rep_id, x$method), ]
+  stopifnot(all(x$valid), identical(x$rep_id, rep(ids, each = length(methods6))),
+            identical(x$method, rep(methods6, length(ids))))
+  matrix(x$est, nrow = length(methods6))
+})
+```
+
+## 2. Nonparametric bootstrap
+
+Sampling counts represent draws of individuals with replacement. Each sample uses a new pooled top-20% selection and refitted censoring models. The weights use censoring survival immediately before death.
+
+```{r s6b-estimators}
+prepare <- function(d) {
+  ord <- order(d$time)
+  x <- d[ord, ]
+  stopifnot(!anyDuplicated(x$time[x$time < cfg$tau]), !anyDuplicated(x$S))
+  pre <- which(x$time < cfg$tau)
+  death <- which(x$O)
+  list(ord = ord, rank = order(-x$S), G = x$G,
+       X = cbind(G = x$G, S = x$S, GS = x$G*x$S),
+       y = cbind(x$time, x$L), L = x$L, pre = pre, death = death,
+       strata = list(pre[x$G[pre] == 0], pre[x$G[pre] == 1]),
+       oracle = exp(x$hc[death]*(x$time[death]/cfg$tau)^cfg$shape))
+}
+
+# Weighted Breslow fits reproduce duplicated rows.
+cox_ipcw <- function(v, m) {
+  j <- which(m > 0L)
+  w <- m[j]
+  fit <- coxph.fit(v$X[j, , drop = FALSE], v$y[j, , drop = FALSE],
+                   strata = NULL, offset = NULL, init = NULL,
+                   control = coxph.control(eps = 1e-11), weights = w,
+                   method = "breslow", rownames = NULL, resid = FALSE)
+  if (anyNA(fit$coefficients)) stop("Singular censoring fit")
+  rr <- exp(fit$linear.predictors)
+  risk <- rev(cumsum(rev(w*rr)))
+  H <- cumsum(w*v$L[j]/risk)
+  out <- numeric(length(m))
+  out[j] <- H*rr
+  exp(out[v$death])
+}
+
+# All original exit times before the horizon are unique.
+km_ipcw <- function(v, m, total, female) {
+  h <- numeric(length(v$pre))
+  sizes <- c(total - female, female)
+  for (g in 1:2) {
+    j <- v$strata[[g]]
+    z <- m[j]
+    risk <- sizes[g] - cumsum(z) + z
+    h[j] <- cumprod(1 - v$L[j]*z/pmax.int(risk, 1L))
+  }
+  s <- h[v$death]
+  s[m[v$death] == 0L] <- 1
+  1/s
+}
+
+boot_est <- function(v, counts) {
+  m <- counts[v$ord]
+  n <- length(m)
+  k <- round(n*cfg$cap)
+  cum <- cumsum(m[v$rank])
+  r <- which(cum >= k)[1L]
+  sel <- integer(n)
+  chosen <- v$rank[seq_len(r)]
+  sel[chosen] <- m[chosen]
+  sel[v$rank[r]] <- sel[v$rank[r]] - (cum[r] - k)
+
+  nf <- sum(m*v$G)
+  sf <- sum(sel*v$G)
+  w2 <- km_ipcw(v, m, n, nf)
+  ws <- km_ipcw(v, sel, k, sf)
+  wu <- km_ipcw(v, m - sel, n - k, nf - sf)
+  w4 <- tryCatch(cox_ipcw(v, m), warning = function(e) NA_real_,
+                 error = function(e) NA_real_)
+  i <- v$death
+  f <- v$G[i] == 1
+  a <- sel[i]
+  b <- m[i] - a
+  W <- cbind(1, w2, ws, w4, v$oracle)
+  hit <- W*a
+  miss <- W*b
+  miss[, 3] <- wu*b
+  sensitivity <- function(j) {
+    num <- colSums(hit[j, , drop = FALSE])
+    num/(num + colSums(miss[j, , drop = FALSE]))
+  }
+  unname(sensitivity(f) - sensitivity(!f))
+}
+```
+
+## 3. Paired draws and restartable computation
+
+```{r s6b-run}
+one_rep <- function(b) {
+  # Use a separate bootstrap substream, shared across scenarios and methods.
+  assign(".Random.seed", nextRNGSubStream(streams[[b]]), envir = .GlobalEnv)
+  n <- cfg$n
+  counts <- vapply(seq_len(B), function(k)
+    tabulate(sample.int(n, n, replace = TRUE), n), integer(n))
+
+  lapply(seq_len(nrow(grid)), function(j) {
+    assign(".Random.seed", streams[[b]], envir = .GlobalEnv)
+    d <- generate(grid[j, ], cfg)
+    # Preserve exact time ties by using the original expanded-row estimator.
+    if (anyDuplicated(d$time[d$time < cfg$tau]) || anyDuplicated(d$S)) {
+      err <- max(abs(estimate(d, cfg)$est - reference[[j]][, b]))
+      stopifnot(is.finite(err), err < 1e-8)
+      assign(".Random.seed", nextRNGSubStream(streams[[b]]), envir = .GlobalEnv)
+      draws <- vapply(seq_len(B), function(k) {
+        ix <- sample.int(n, n, replace = TRUE)
+        ans <- estimate(d[ix, ], cfg)
+        ifelse(ans$issue == "", ans$est, NA_real_)
+      }, numeric(length(methods6)))
+      return(list(draws = draws, err = err, retry = integer(), expanded = TRUE))
+    }
+    v <- prepare(d)
+    err <- max(abs(boot_est(v, rep.int(1L, n)) - reference[[j]][, b]))
+    stopifnot(is.finite(err), err < 1e-8)
+    draws <- vapply(seq_len(B), function(k) boot_est(v, counts[, k]),
+                    numeric(length(methods6)))
+    retry <- which(colSums(!is.finite(draws)) > 0L)
+    # Check flagged fits on the same resample using the Step 6A implementation.
+    for (k in retry) {
+      ix <- rep(seq_len(n), counts[, k])
+      ref <- estimate(d[ix, ], cfg)
+      draws[, k] <- ifelse(ref$issue == "", ref$est, NA_real_)
+    }
+    list(draws = draws, err = err, retry = retry)
+  })
+}
+
+workers <- getOption("step6b.workers", max(1L, min(6L, detectCores() - 1L),
+                                           na.rm = TRUE))
+batch_size <- 2L
+batches <- split(ids, ceiling(ids/batch_size))
+key <- digest::digest(list(cfg, grid, streams, reference, a$engine, B, batch_size,
+                           lapply(list(prepare, km_ipcw, cox_ipcw, boot_est, one_rep), body),
+                           getRversion(), packageVersion("survival")))
+cache <- file.path(path, "06B_batches", key)
+dir.create(cache, recursive = TRUE, showWarnings = FALSE)
+files <- file.path(cache, sprintf("batch_%04d.rds", seq_along(batches)))
+
+run_batch <- function(k) {
+  values <- lapply(batches[[k]], one_rep)
+  tmp <- tempfile(tmpdir = dirname(files[k]))
+  saveRDS(list(ids = batches[[k]], values = values), tmp, compress = FALSE)
+  stopifnot(file.rename(tmp, files[k]))
+  k
+}
+
+run_pending <- function() {
+  todo <- which(!file.exists(files))
+  if (!length(todo)) return(invisible(NULL))
+  if (workers == 1L) return(invisible(lapply(todo, run_batch)))
+  cl <- makeCluster(min(workers, length(todo)))
+  on.exit(stopCluster(cl))
+  clusterEvalQ(cl, library(survival))
+  clusterEvalQ(cl, library(parallel))
+  clusterExport(cl, c("B","cfg","grid","methods6","streams","reference","prepare",
+                      "generate","estimate","screen","km_weight","cox_weight",
+                      "km_ipcw","cox_ipcw","boot_est","one_rep","batches","files",
+                      "run_batch"), envir = environment())
+  invisible(parLapplyLB(cl, todo, run_batch, chunk.size = 1L))
+}
+run_pending()
+```
+
+## 4. Percentile intervals
+
+The 95% intervals use type 7 empirical quantiles. All 499 estimates must be finite for a method to contribute an interval. A failure in one method does not remove the other methods.
+
+```{r s6b-intervals}
+# Reconstruct the original draw for a stricter Cox fit if both initial fits failed.
+refit_cox <- function(b, j, k) {
+  assign(".Random.seed", streams[[b]], envir = .GlobalEnv)
+  d <- generate(grid[j, ], cfg)
+  assign(".Random.seed", nextRNGSubStream(streams[[b]]), envir = .GlobalEnv)
+  for (r in seq_len(k)) ix <- sample.int(cfg$n, cfg$n, replace = TRUE)
+  x <- screen(d[ix, ], cfg$cap)
+  x$GS <- x$G*x$S
+  fit <- coxph(Surv(time, L) ~ G + S + GS, data = x, ties = "breslow",
+               control = coxph.control(eps = 1e-13, toler.chol = 1e-15,
+                                       timefix = FALSE))
+  stopifnot(all(is.finite(coef(fit))))
+  bh <- basehaz(fit, centered = TRUE)
+  pos <- findInterval(x$time[x$O], bh$time, left.open = TRUE)
+  w <- exp(c(0, bh$hazard)[pos + 1L]*exp(fit$linear.predictors[x$O]))
+  sel <- x$A[x$O]
+  f <- x$G[x$O] == 1L
+  weighted.mean(sel[f], w[f]) - weighted.mean(sel[!f], w[!f])
+}
+
+limits <- function(x) {
+  if (any(!is.finite(x))) return(c(NA_real_, NA_real_))
+  quantile(x, probs, names = FALSE, type = 7)
+}
+
+read_batch <- function(k) {
+  part <- readRDS(files[k])
+  stopifnot(identical(part$ids, batches[[k]]),
+            length(part$values) == length(part$ids))
+  do.call(rbind, lapply(seq_along(part$ids), function(i) {
+    b <- part$ids[i]
+    items <- part$values[[i]]
+    stopifnot(length(items) == nrow(grid))
+    do.call(rbind, lapply(seq_along(items), function(j) {
+      item <- items[[j]]
+      d <- item$draws
+      initial <- rowSums(!is.finite(d))
+      for (r in which(!is.finite(d[4, ]))) {
+        d[4, r] <- tryCatch(refit_cox(b, j, r),
+                            warning = function(e) NA_real_, error = function(e) NA_real_)
+      }
+      stopifnot(nrow(d) == length(methods6), ncol(d) == B,
+                all(abs(d[is.finite(d)]) <= 1))
+      ci <- vapply(seq_along(methods6), function(m) limits(d[m, ]), numeric(2))
+      data.frame(rep_id = b, scenario = grid$scenario[j], gap = grid$gap[j],
+                 method = methods6, est = reference[[j]][, b],
+                 lo = ci[1, ], hi = ci[2, ], failed_draws = rowSums(!is.finite(d)),
+                 before_refit = initial,
+                 expanded = isTRUE(item$expanded),
+                 retries = length(item$retry), replay_error = item$err)
+    }))
+  }))
+}
+
+raw <- do.call(rbind, lapply(seq_along(files), read_batch))
+rownames(raw) <- NULL
+raw$valid <- is.finite(raw$lo) & is.finite(raw$hi)
+stopifnot(nrow(raw) == length(ids)*nrow(grid)*length(methods6),
+          !anyDuplicated(raw[c("rep_id","scenario","gap","method")]),
+          all(with(raw, table(scenario, gap, method)) == length(ids)),
+          all(raw$lo[raw$valid] <= raw$hi[raw$valid]),
+          all(raw$valid == (raw$failed_draws == 0L)))
+
+checks <- data.frame(samples = nrow(raw)/length(methods6),
+                     resamples = nrow(raw)*B/length(methods6),
+                     intervals = sum(raw$valid), failed = sum(!raw$valid),
+                     retries = sum(raw$retries[raw$method == "M1"]),
+                     expanded_samples = sum(raw$expanded[raw$method == "M1"]),
+                     strict_fits = sum(raw$before_refit[raw$method == "M4"]),
+                     max_replay_error = max(raw$replay_error))
+knitr::kable(checks, digits = 14)
+```
+
+## 5. Coverage and directional inference
+
+Rates and Monte Carlo standard errors are percentages. Interval widths are in percentage points. The denominator is the number of valid intervals in each cell. Exclusion requires a strict inequality.
+
+```{r s6b-summary}
+rate <- function(x) 100*mean(x)
+mcse <- function(x) 100*sd(x)/sqrt(length(x))
+summarise_ci <- function(x) {
+  z <- x[x$valid, ]
+  n <- nrow(z)
+  stopifnot(n > 1L)
+  g <- x$gap[1]
+  covered <- z$lo <= g & z$hi >= g
+  negative <- z$hi < 0
+  positive <- z$lo > 0
+  wrong <- correct <- fp <- rep(NA, n)
+  if (g == 0) {
+    fp <- negative | positive
+    stopifnot(all(fp == !covered))
+  } else {
+    wrong <- if (g > 0) negative else positive
+    correct <- if (g > 0) positive else negative
+    stopifnot(!any(wrong & covered))
+  }
+  data.frame(scenario = x$scenario[1], truth_pp = 100*g, method = x$method[1],
+             valid = n, failed = nrow(x) - n, failed_draws = sum(x$failed_draws),
+             refits = sum(x$before_refit),
+             n_cover = sum(covered), coverage = rate(covered), cov_mcse = mcse(covered),
+             mean_width = 100*mean(z$hi - z$lo),
+             n_fp = sum(fp), false_positive = rate(fp), fp_mcse = mcse(fp),
+             n_wrong = sum(wrong), wrong_dir = rate(wrong), wrong_mcse = mcse(wrong),
+             correct_dir = rate(correct), includes_zero = rate(!negative & !positive))
+}
+cells <- split(raw, list(raw$method, raw$scenario, raw$gap), drop = TRUE)
+performance <- do.call(rbind, lapply(cells, summarise_ci))
+rownames(performance) <- NULL
+keys <- c("scenario","truth_pp","method")
+knitr::kable(performance[c(keys,"valid","failed","refits","failed_draws","coverage",
+                          "cov_mcse","mean_width")], digits = 2)
+```
+
+### Zero true gap
+
+```{r s6b-null}
+null <- subset(performance, truth_pp == 0)
+knitr::kable(null[c(keys,"n_fp","false_positive","fp_mcse")], digits = 2)
+```
+
+### Nonzero true gap
+
+```{r s6b-sign}
+nonzero <- subset(performance, truth_pp != 0)
+knitr::kable(nonzero[c(keys,"n_wrong","wrong_dir","wrong_mcse",
+                       "correct_dir","includes_zero")], digits = 2)
+```
+
+## 6. Export
+
+```{r s6b-save}
+inference <- list(cfg = cfg, B = B, parameters = grid, probs = probs,
+                  quantile_type = 7L, streams = streams, checks = checks,
+                  intervals = raw, performance = performance,
+                  refit_log = raw[raw$before_refit > 0L, ],
+                  main_key = a$cache_key, cache_key = key, session = sessionInfo())
+saveRDS(inference, file.path(path, "06B_bootstrap_inference.rds"))
+```

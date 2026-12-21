@@ -1,0 +1,194 @@
+---
+title: "Step 6A. Main simulation"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Frozen design and estimators
+
+```{r s6a-design}
+library(survival)
+library(parallel)
+path <- "derived"
+pilot <- readRDS(file.path(path, "05_pilot.rds"))
+cfg <- pilot$cfg
+cfg$reps <- cfg$formal
+cfg$seed <- 20261222L
+cfg$boot <- NULL
+grid <- pilot$parameters
+methods6 <- paste0("M", 1:5)
+stopifnot(cfg$seed != pilot$cfg$seed, cfg$reps > 1L,
+          !anyDuplicated(grid[c("scenario", "gap")]),
+          nrow(grid) == nrow(pilot$scenarios) * length(cfg$gaps))
+
+# Load only the two function blocks. Do not rerun the pilot.
+src <- readLines("05_simulation_pilot.Rmd", encoding = "UTF-8")
+block <- function(label) {
+  start <- which(trimws(src) == paste0("```{r ", label, "}"))
+  stopifnot(length(start) == 1L)
+  end <- min(which(seq_along(src) > start & trimws(src) == "```"))
+  src[(start + 1L):(end - 1L)]
+}
+engine <- c(block("s5-generate"), block("s5-estimate"))
+eval(parse(text = engine))
+```
+
+## 2. Reproducible parallel batches
+
+```{r s6a-simulation}
+# Each replication has a separate stream shared across all design cells.
+set.seed(cfg$seed, kind = "L'Ecuyer-CMRG", normal.kind = "Inversion",
+         sample.kind = "Rejection")
+streams <- vector("list", cfg$reps)
+streams[[1]] <- .Random.seed
+for (b in 2:cfg$reps) streams[[b]] <- nextRNGStream(streams[[b - 1L]])
+
+batch_size <- 25L
+workers <- max(1L, min(6L, detectCores() - 1L), na.rm = TRUE)
+ids <- seq_len(cfg$reps)
+batches <- split(ids, ceiling(ids / batch_size))
+
+simulate_batch <- function(ids) {
+  cells <- lapply(seq_len(nrow(grid)), function(j) {
+    p <- grid[j, ]
+    out <- do.call(rbind, lapply(ids, function(b) {
+      assign(".Random.seed", streams[[b]], envir = .GlobalEnv)
+      x <- estimate(generate(p, cfg), cfg)
+      x$rep_id <- b
+      x
+    }))
+    data.frame(scenario = p$scenario, gap = p$gap, out)
+  })
+  do.call(rbind, cells)
+}
+
+# A changed design, engine or software version starts a separate cache.
+key <- digest::digest(list(cfg, grid, engine, streams, batch_size,
+                           body(simulate_batch), getRversion(), packageVersion("survival")))
+cache <- file.path(path, "06A_batches", key)
+dir.create(cache, recursive = TRUE, showWarnings = FALSE)
+files <- file.path(cache, sprintf("batch_%03d.rds", seq_along(batches)))
+
+run_batch <- function(k) {
+  x <- simulate_batch(batches[[k]])
+  tmp <- tempfile(tmpdir = dirname(files[k]))
+  saveRDS(x, tmp, compress = FALSE)
+  stopifnot(file.rename(tmp, files[k]))
+  k
+}
+
+run_pending <- function() {
+  todo <- which(!file.exists(files))
+  if (!length(todo)) return(invisible(NULL))
+  if (workers == 1L) return(invisible(lapply(todo, run_batch)))
+  cl <- makeCluster(min(workers, length(todo)))
+  on.exit(stopCluster(cl))
+  clusterEvalQ(cl, library(survival))
+  clusterExport(cl, c("cfg","grid","streams","batches","files","generate",
+                      "screen","km_weight","cox_weight","estimate","simulate_batch",
+                      "run_batch"), envir = environment())
+  invisible(parLapplyLB(cl, todo, run_batch, chunk.size = 1L))
+}
+run_pending()
+raw <- do.call(rbind, lapply(files, readRDS))
+rownames(raw) <- NULL
+```
+
+## 3. Design checks
+
+```{r s6a-checks}
+id <- c("scenario","gap","rep_id","method")
+s0 <- subset(raw, scenario == "S0")
+ok <- raw$issue == "" & is.finite(raw$est) & is.finite(raw$full)
+stopifnot(nrow(raw) == nrow(grid)*cfg$reps*length(methods6),
+          !anyDuplicated(raw[id]), all(raw$rep_id %in% ids),
+          setequal(raw$method, methods6),
+          all(with(raw, table(scenario, gap, method)) == cfg$reps),
+          all(s0$issue == ""), max(abs(s0$est - s0$full)) < 1e-12,
+          all(abs(raw$est[ok]) <= 1), all(raw$max_w[ok] >= 1))
+raw$valid <- ok
+design <- aggregate(cbind(mort,cenM,cenF,fullM,fullF,full) ~ scenario + gap,
+                    subset(raw, method == "M1"), mean)
+design$truth_pp <- 100*design$gap
+design$full_pp <- 100*design$full
+knitr::kable(design[c("scenario","truth_pp","mort","cenM","cenF",
+                      "fullM","fullF","full_pp")], digits = 4)
+```
+
+## 4. Accuracy and Monte Carlo precision
+
+Gaps, errors and standard errors for gaps are in percentage points. Probabilities are proportions. The paired change is the estimate minus the complete-data gap in the same sample.
+
+```{r s6a-performance}
+mcse <- function(x) sd(x)/sqrt(length(x))
+summarise_cell <- function(x) {
+  g <- x$gap[1]
+  z <- x[x$valid, ]
+  n <- nrow(z)
+  stopifnot(n > 1L)
+  e <- 100*(z$est - g)
+  h <- 100*(z$est - z$full)
+  rmse <- sqrt(mean(e^2))
+  wrong <- induced <- recovery <- baseline <- tie <- rep(NA_real_, n)
+  if (g != 0) {
+    wrong <- z$est*g < 0
+    baseline <- z$full*g < 0
+    induced <- z$full*g > 0 & wrong
+    recovery <- baseline & z$est*g > 0
+    tie <- z$est == 0
+  }
+  data.frame(scenario = x$scenario[1], truth_pp = 100*g, method = x$method[1],
+    valid = n, failed = nrow(x)-n, failure = 1-n/nrow(x),
+    mean_pp = 100*mean(z$est), bias = mean(e), mcse = mcse(e),
+    biasF = 100*(mean(z$seF) - cfg$male - g),
+    biasM = 100*(mean(z$seM) - cfg$male),
+    rmse = rmse, rmse_mcse = if (rmse > 0) mcse(e^2)/(2*rmse) else 0,
+    emp_sd = sd(e), paired_change = mean(h), paired_mcse = mcse(h),
+    full_error = mean(baseline), reversal = mean(wrong), rev_mcse = mcse(wrong),
+    induced = mean(induced), induced_mcse = mcse(induced),
+    recovery = mean(recovery), recovery_mcse = mcse(recovery), tie = mean(tie),
+    essF = median(z$essF), essM = median(z$essM),
+    min_ess = min(z$essF, z$essM), median_p99 = median(z$p99),
+    p99_max = unname(quantile(z$max_w, .99)), peak = max(z$max_w))
+}
+cells <- split(raw, list(raw$method, raw$scenario, raw$gap), drop = TRUE)
+performance <- do.call(rbind, lapply(cells, summarise_cell))
+rownames(performance) <- NULL
+stopifnot(max(abs(performance$biasF - performance$biasM - performance$bias)) < 1e-10)
+keys <- c("scenario","truth_pp","method")
+knitr::kable(performance[c(keys,"mean_pp","bias","mcse","rmse","rmse_mcse",
+                          "emp_sd","paired_change","paired_mcse")], digits = 3)
+```
+
+### Group-specific sensitivity bias
+
+```{r s6a-subgroups}
+knitr::kable(performance[c(keys,"biasF","biasM","bias")], digits = 3)
+```
+
+## 5. Directional errors
+
+Strict sign changes use all valid pairs as the denominator. Ties are reported separately. Directional measures are undefined under a zero true gap.
+
+```{r s6a-direction}
+direction <- subset(performance, truth_pp != 0)
+knitr::kable(direction[c(keys,"full_error","reversal","rev_mcse","induced",
+                         "induced_mcse","recovery","recovery_mcse","tie")], digits = 4)
+```
+
+## 6. Weight stability and export
+
+ESS refers to weighted observed deaths within each group. The last three columns report the median within-sample 99th percentile, the 99th percentile of sample maxima and the overall maximum.
+
+```{r s6a-export}
+knitr::kable(performance[c(keys,"valid","failed","failure","essF","essM","min_ess",
+                          "median_p99","p99_max","peak")], digits = 4)
+main <- list(cfg = cfg, parameters = grid, streams = streams, engine = engine,
+             design = design, raw = raw, performance = performance,
+             failures = raw[!ok, c(id,"issue")], cache_key = key,
+             session = sessionInfo())
+saveRDS(main, file.path(path, "06A_simulation_main.rds"))
+```
