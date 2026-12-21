@@ -1,0 +1,200 @@
+---
+title: "Step 2. Descriptive and missing data analyses"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Cohort and survey design
+
+```{r s2-design, message=FALSE}
+library(survey)
+path <- "derived"
+s1 <- readRDS(file.path(path, "01_cohort.rds"))
+d <- s1$cohort
+u <- s1$short_followup
+frame <- s1$design
+vars <- s1$predictors
+
+stopifnot(
+  !anyDuplicated(frame$SEQN), !anyDuplicated(c(d$SEQN, u$SEQN)),
+  setequal(d$SEQN, frame$SEQN[frame$in_cohort]),
+  all(u$SEQN %in% frame$SEQN), all(is.na(u$death_5y)),
+  all(d$death_5y %in% 0:1), all(d$complete_case == complete.cases(d[vars])),
+  all(is.finite(frame$weight) & frame$weight > 0)
+)
+
+# Define the survey design before restricting to study domains.
+i <- match(frame$SEQN, d$SEQN)
+frame$death_5y <- d$death_5y[i]
+stopifnot(all(frame$weight[match(d$SEQN, frame$SEQN)] == d$weight))
+full <- svydesign(ids = ~SDMVPSU, strata = ~SDMVSTRA,
+                  weights = ~weight, nest = TRUE, data = frame)
+study <- subset(full, in_cohort)
+
+by_group <- function(x, keys, fun) {
+  rows <- lapply(split(x, x[keys], drop = TRUE), function(g) {
+    ans <- fun(g)
+    cbind(g[rep(1L, nrow(ans)), keys, drop = FALSE], ans)
+  })
+  out <- do.call(rbind, rows)
+  rownames(out) <- NULL
+  out
+}
+
+groups <- function(fun) {
+  overall <- transform(by_group(d, "split", fun), sex = "All")
+  rbind(by_group(d, c("split", "sex"), fun), overall)
+}
+
+show_table <- function(x) knitr::kable(x, digits = 2, row.names = FALSE)
+```
+
+## 2. Baseline characteristics
+
+Means, SDs and percentages use survey weights and variable-specific
+observed values. Counts are unweighted. Age is capped at 80 years.
+
+```{r s2-baseline}
+baseline_stats <- function(g, w = g$weight) {
+  m <- function(x) weighted.mean(x, w, na.rm = TRUE)
+  sd_w <- function(x) sqrt(m((x - m(x))^2))
+
+  data.frame(
+    n = nrow(g), female_pct = 100 * m(g$sex == "Female"),
+    age_mean = m(g$age), age_sd = sd_w(g$age),
+    bmi_mean = m(g$bmi), bmi_sd = sd_w(g$bmi),
+    sbp_mean = m(g$sbp), sbp_sd = sd_w(g$sbp),
+    never_pct = 100 * m(g$smoking == "Never"),
+    former_pct = 100 * m(g$smoking == "Former"),
+    current_pct = 100 * m(g$smoking == "Current")
+  )
+}
+
+baseline <- groups(baseline_stats)
+show_table(baseline)
+```
+
+## 3. Five-year mortality
+
+Counts and crude percentages are unweighted. The 95% confidence
+intervals use the survey design and a logit transformation.
+
+```{r s2-mortality}
+mortality <- groups(function(g) {
+  domain <- subset(study, SEQN %in% g$SEQN)
+  est <- svyciprop(~death_5y, domain, method = "logit",
+                   level = 0.95, df = degf(domain))
+  ci <- as.numeric(confint(est))
+  data.frame(n = nrow(g), deaths = sum(g$death_5y),
+             crude_pct = 100 * mean(g$death_5y),
+             weighted_pct = 100 * as.numeric(coef(est)),
+             lower_pct = 100 * ci[1], upper_pct = 100 * ci[2])
+})
+show_table(mortality)
+```
+
+## 4. Predictor missingness
+
+Each percentage uses all participants in the corresponding group.
+Any missing counts each participant once.
+
+```{r s2-missingness}
+missing_stats <- function(g) {
+  flag <- cbind(is.na(g[vars]), any_missing = !g$complete_case)
+  data.frame(variable = colnames(flag), n = nrow(g),
+             missing_n = colSums(flag), crude_pct = 100 * colMeans(flag),
+             weighted_pct = 100 * colSums(flag * g$weight) / sum(g$weight))
+}
+
+missing_summary <- groups(missing_stats)
+missing_cycle <- by_group(d, c("split", "cycle"), missing_stats)
+missing_cycle_sex <- by_group(d, c("split", "cycle", "sex"), missing_stats)
+
+show_table(missing_summary)
+show_table(missing_cycle)
+show_table(missing_cycle_sex)
+```
+
+## 5. Complete-case exclusions
+
+Exclusion percentages use separate denominators for participants who
+died within five years and those who survived five years.
+
+```{r s2-exclusions}
+loss <- groups(function(g) {
+  event <- g$death_5y == 1
+  miss <- !g$complete_case
+  data.frame(
+    n = nrow(g), excluded = sum(miss), retained = sum(!miss),
+    deaths = sum(event), deaths_lost = sum(event & miss),
+    deaths_retained = sum(event & !miss),
+    death_loss_pct = 100 * mean(miss[event]),
+    nonevent_loss_pct = 100 * mean(miss[!event]),
+    weighted_death_loss_pct = 100 * weighted.mean(miss[event], g$weight[event])
+  )
+})
+
+pattern <- apply(is.na(d[vars]), 1, function(z) {
+  if (any(z)) paste(vars[z], collapse = " + ") else "Complete"
+})
+patterns <- aggregate(
+  list(n = rep(1L, nrow(d)), deaths = d$death_5y),
+  by = list(split = d$split, pattern = pattern), FUN = sum
+)
+show_table(loss)
+show_table(patterns)
+```
+
+## 6. Participants with insufficient follow-up
+
+This sample-level comparison uses unweighted observed values.
+No mortality outcome is assigned to participants with short follow-up.
+
+```{r s2-followup}
+followup <- data.frame()
+if (nrow(u) > 0) {
+  compare <- list(short_followup = u,
+                  same_cycle = d[d$cycle %in% u$cycle, ],
+                  same_split = d[d$split %in% u$split, ])
+  followup <- do.call(rbind, lapply(names(compare), function(k) {
+    g <- compare[[k]]
+    data.frame(group = k, baseline_stats(g, rep(1, nrow(g))),
+               bmi_n = sum(!is.na(g$bmi)), sbp_n = sum(!is.na(g$sbp)),
+               smoking_n = sum(!is.na(g$smoking)), incomplete = sum(!g$complete_case))
+  }))
+  show_table(followup)
+}
+```
+
+## 7. Survey weights and output
+
+Kish effective sample sizes describe weight dispersion before artificial censoring.
+
+```{r s2-output}
+kish <- function(w) sum(w)^2 / sum(w^2)
+weight_stats <- groups(function(g) {
+  w <- g$weight
+  data.frame(n = length(w), minimum = min(w), median = median(w),
+             p99 = unname(quantile(w, 0.99)), maximum = max(w),
+             ess = kish(w), death_ess = kish(w[g$death_5y == 1]))
+})
+show_table(weight_stats)
+
+stopifnot(
+  sum(patterns$n) == nrow(d), sum(patterns$deaths) == sum(d$death_5y),
+  all(loss$deaths == loss$deaths_lost + loss$deaths_retained),
+  sum(loss$excluded[loss$sex == "All"]) == sum(!d$complete_case),
+  all(mortality$lower_pct <= mortality$weighted_pct),
+  all(mortality$weighted_pct <= mortality$upper_pct)
+)
+
+results <- list(
+  baseline = baseline, mortality = mortality, missing_summary = missing_summary,
+  missing_cycle = missing_cycle, missing_cycle_sex = missing_cycle_sex,
+  loss = loss, patterns = patterns, followup = followup, weights = weight_stats
+)
+saveRDS(results, file.path(path, "02_descriptive_analysis.rds"))
+```
