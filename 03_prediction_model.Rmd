@@ -1,0 +1,237 @@
+---
+title: "Step 3. Cox model development and temporal validation"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Study cohorts
+
+```{r s3-data, message=FALSE}
+library(survival)
+library(survey)
+
+path <- "derived"
+s1 <- readRDS(file.path(path, "01_cohort.rds"))
+tau <- s1$horizon
+dev <- subset(s1$cohort, split == "development")
+val <- subset(s1$cohort, split == "validation")
+stopifnot(
+  max(dev$cycle) < min(val$cycle),
+  !anyDuplicated(c(dev$SEQN, val$SEQN)),
+  !anyDuplicated(s1$design$SEQN),
+  all(is.finite(s1$cohort$weight) & s1$cohort$weight > 0),
+  all(s1$cohort$death_5y %in% 0:1),
+  all(s1$cohort$time_cox > 0 & s1$cohort$time_cox <= tau),
+  all(s1$cohort$time_cox[s1$cohort$death_5y == 0] == tau)
+)
+
+# Keep the parent MEC sample for domain variance estimation.
+domain <- function(x) {
+  f <- s1$design
+  f <- f[f$split %in% unique(x$split), ]
+  j <- match(f$SEQN, x$SEQN)
+  f$keep <- !is.na(j)
+  stopifnot(sum(f$keep) == nrow(x), all(f$in_cohort[f$keep]),
+            all(f$weight[f$keep] == x$weight[j[f$keep]]))
+  for (v in setdiff(names(x), names(f))) f[[v]] <- x[[v]][j]
+  des <- svydesign(~SDMVPSU, strata = ~SDMVSTRA, weights = ~weight,
+                   data = f, nest = TRUE)
+  subset(des, keep)
+}
+```
+
+## 2. Development-only preprocessing
+
+```{r s3-preprocess}
+wq <- function(x, w, p) {
+  j <- order(x, na.last = NA)
+  stopifnot(length(j) > 0, all(is.finite(w[j]) & w[j] > 0))
+  cdf <- cumsum(w[j]) / sum(w[j])
+  vapply(p, function(q) x[j[which(cdf >= q)[1]]], numeric(1))
+}
+
+probs <- c(.05, .35, .65, .95)
+mode_smoke <- names(which.max(xtabs(weight ~ smoking, dev)))
+prep <- list(
+  bmi = wq(dev$bmi, dev$weight, .5),
+  sbp = wq(dev$sbp, dev$weight, .5),
+  smoking = mode_smoke,
+  sex_levels = levels(dev$sex),
+  smoke_levels = levels(dev$smoking),
+  knots = lapply(dev[c("age", "bmi", "sbp")], wq, w = dev$weight, p = probs)
+)
+print(prep)
+
+# Nonlinear terms of a restricted cubic spline. The linear term enters separately.
+rcs_terms <- function(x, k) {
+  stopifnot(length(k) == 4L, all(diff(k) > 0))
+  h <- function(a) pmax(x - a, 0)^3
+  term <- function(a) {
+    (h(a) - h(k[3]) * (k[4] - a) / (k[4] - k[3]) +
+       h(k[4]) * (k[3] - a) / (k[4] - k[3])) / (k[4] - k[1])^2
+  }
+  cbind(term(k[1]), term(k[2]))
+}
+
+prepare <- function(x, p) {
+  stopifnot(all(x$sex %in% p$sex_levels),
+            all(is.na(x$smoking) | x$smoking %in% p$smoke_levels))
+  x$sex <- factor(x$sex, levels = p$sex_levels)
+  x$smoking <- factor(x$smoking, levels = p$smoke_levels)
+  for (v in c("bmi", "sbp", "smoking")) {
+    miss <- is.na(x[[v]])
+    x[[paste0(v, "_mis")]] <- as.integer(miss)
+    x[[v]][miss] <- p[[v]]
+  }
+  for (v in c("age", "bmi")) {
+    b <- rcs_terms(x[[v]], p$knots[[v]])
+    x[paste0(v, "_nl", 1:2)] <- as.data.frame(b)
+  }
+  stopifnot(!anyNA(x))
+  x
+}
+
+train <- prepare(dev[c("SEQN", "split", "weight", "time_cox", "death_5y",
+                       s1$predictors)], prep)
+train_design <- domain(train)
+```
+
+## 3. Survey-weighted Cox model
+
+```{r s3-cox}
+form <- Surv(time_cox, death_5y) ~ age + age_nl1 + age_nl2 + sex +
+  bmi + bmi_nl1 + bmi_nl2 + sbp + smoking + bmi_mis + sbp_mis + smoking_mis
+
+fit <- svycoxph(form, design = train_design, ties = "breslow",
+                x = TRUE, y = TRUE, na.action = na.fail)
+stopifnot(all(is.finite(coef(fit))), all(is.finite(vcov(fit))),
+          fit$n == nrow(dev), fit$nevent == sum(dev$death_5y))
+parameters <- data.frame(term = names(coef(fit)), beta = unname(coef(fit)),
+                         design_se = sqrt(diag(vcov(fit))), row.names = NULL)
+knitr::kable(parameters, digits = 5)
+
+# Breslow baseline at the same reference as the centered linear predictor.
+tr <- train_design$variables
+lp <- fit$linear.predictors
+stopifnot(all(tr$time_cox == fit$y[, 1]), all(tr$death_5y == fit$y[, 2]))
+times <- sort(unique(tr$time_cox[tr$death_5y == 1]))
+increments <- vapply(times, function(t) {
+  events <- tr$time_cox == t & tr$death_5y == 1
+  at_risk <- tr$time_cox >= t
+  sum(tr$weight[events]) / sum(tr$weight[at_risk] * exp(lp[at_risk]))
+}, numeric(1))
+baseline <- data.frame(month = times, cumhaz = cumsum(increments))
+H_ref <- tail(baseline$cumhaz, 1)
+stopifnot(is.finite(H_ref), H_ref > 0, all(diff(baseline$cumhaz) > 0))
+
+model <- list(prep = prep, fit = fit, baseline = baseline,
+              horizon = tau, H_ref = H_ref, predictors = s1$predictors)
+saveRDS(model, file.path(path, "03_cox_model.rds"))
+```
+
+## 4. Development diagnostics
+
+```{r s3-diagnostics}
+# Assess SBP nonlinearity without changing the primary model.
+b <- rcs_terms(tr$sbp, prep$knots$sbp)
+aux <- update(train_design, sbp_nl1 = b[, 1], sbp_nl2 = b[, 2])
+flex <- svycoxph(update(form, . ~ . + sbp_nl1 + sbp_nl2),
+                 design = aux, ties = "breslow", x = TRUE, y = TRUE)
+
+# Compare predictor effects across the two halves of follow-up.
+long <- survSplit(Surv(time_cox, death_5y) ~ ., data = tr,
+                  cut = tau / 2, start = "start")
+long$late <- as.integer(long$start >= tau / 2)
+long_des <- svydesign(~SDMVPSU, strata = ~SDMVSTRA, weights = ~weight,
+                      nest = TRUE, data = long)
+ph_form <- update(form, Surv(start, time_cox, death_5y) ~ . +
+  late:(age + age_nl1 + age_nl2 + sex + bmi + bmi_nl1 + bmi_nl2 + sbp + smoking))
+ph_fit <- svycoxph(ph_form, design = long_des, ties = "breslow", x = TRUE, y = TRUE)
+ph_terms <- grep("late", attr(terms(ph_form), "term.labels"), value = TRUE)
+diagnostics <- list(
+  age = regTermTest(fit, ~age_nl1 + age_nl2),
+  bmi = regTermTest(fit, ~bmi_nl1 + bmi_nl2),
+  sbp = regTermTest(flex, ~sbp_nl1 + sbp_nl2),
+  ph = regTermTest(ph_fit, ph_terms)
+)
+print(diagnostics)
+```
+
+## 5. Frozen five-year predictions
+
+```{r s3-predict}
+model <- readRDS(file.path(path, "03_cox_model.rds"))
+score <- function(x, model) {
+  z <- prepare(x[model$predictors], model$prep)
+  lp <- as.numeric(predict(model$fit, newdata = z, type = "lp", reference = "sample"))
+  risk <- -expm1(-model$H_ref * exp(lp))
+  stopifnot(length(risk) == nrow(x), all(is.finite(lp)), all(risk > 0 & risk < 1))
+  data.frame(SEQN = x$SEQN, lp = lp, risk_5y = risk)
+}
+
+pred <- score(val[c("SEQN", model$predictors)], model)
+stopifnot(identical(pred$SEQN, val$SEQN))
+v <- cbind(val[c("SEQN", "cycle", "split", "sex", "SDMVSTRA", "SDMVPSU",
+                 "weight", "time_months", "time_cox", "death_5y", "complete_case")],
+           pred[c("lp", "risk_5y")])
+v$eta <- log(model$H_ref) + v$lp
+vd <- domain(v)
+```
+
+## 6. Temporal validation
+
+```{r s3-validation}
+# Cumulative cases and dynamic controls. Tied risks receive half credit.
+auc_cd <- function(y, r, w) {
+  stopifnot(all(c(0, 1) %in% y))
+  a <- rowsum(cbind(case = w * y, control = w * (1 - y)),
+              match(r, sort(unique(r))), reorder = TRUE)
+  below <- cumsum(a[, 2]) - a[, 2] / 2
+  sum(a[, 1] * below) / (sum(a[, 1]) * sum(a[, 2]))
+}
+
+# Fixed-horizon calibration on the complementary log-log scale.
+cal <- svyglm(death_5y ~ eta, design = vd, family = quasibinomial("cloglog"))
+stopifnot(cal$converged, all(is.finite(coef(cal))))
+ci <- confint(cal, "eta", level = .95)
+performance <- with(v, data.frame(
+  n = length(SEQN), deaths = sum(death_5y),
+  observed = weighted.mean(death_5y, weight),
+  predicted = weighted.mean(risk_5y, weight),
+  auc_5y = auc_cd(death_5y, risk_5y, weight),
+  brier_5y = weighted.mean((death_5y - risk_5y)^2, weight),
+  slope = unname(coef(cal)["eta"]), lower = ci[1], upper = ci[2]
+))
+knitr::kable(performance, digits = 5)
+```
+
+## 7. Calibration plot and output
+
+```{r s3-calibration, fig.width=6, fig.height=5.5}
+cuts <- unique(wq(v$risk_5y, v$weight, (1:9) / 10))
+bins <- cut(v$risk_5y, c(-Inf, cuts, Inf), labels = FALSE)
+calibration <- do.call(rbind, lapply(split(v, bins), function(g) {
+  data.frame(n = nrow(g), deaths = sum(g$death_5y),
+             predicted = weighted.mean(g$risk_5y, g$weight),
+             observed = weighted.mean(g$death_5y, g$weight))
+}))
+stopifnot(sum(calibration$n) == nrow(v),
+          sum(calibration$deaths) == sum(v$death_5y))
+
+lim <- c(0, 1.05 * 100 * max(calibration[c("predicted", "observed")]))
+plot(100 * calibration$predicted, 100 * calibration$observed,
+     xlim = lim, ylim = lim, asp = 1, type = "n", las = 1,
+     xlab = "Mean predicted 5-year mortality (%)",
+     ylab = "Observed 5-year mortality (%)")
+abline(0, 1, lty = 2, col = "grey45")
+lines(100 * calibration$predicted, 100 * calibration$observed,
+      type = "b", col = "#00665C", lwd = 2, pch = 16)
+
+saveRDS(list(validation = v, performance = performance,
+             calibration = calibration, parameters = parameters,
+             diagnostics = diagnostics, horizon = tau),
+        file.path(path, "03_validation.rds"))
+```
