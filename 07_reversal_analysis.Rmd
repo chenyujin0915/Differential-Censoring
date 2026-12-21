@@ -1,0 +1,418 @@
+---
+title: "Step 7. Direction reversal and theoretical boundary analysis"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Fixed design
+
+```{r s7-design}
+path <- "derived"
+main <- readRDS(file.path(path, "06A_simulation_main.rds"))
+cfg <- main$cfg
+s3 <- subset(main$parameters, startsWith(scenario, "S3"))
+pars <- unique(s3[c("gap","aM","bM","aF","bF")])
+target <- unique(c(s3$pM, s3$pF))
+limit <- max(abs(c(s3$gM, s3$gF)))
+axis_g <- seq(-limit, limit, length.out = 81L)
+delta <- unique(pars$gap[pars$gap > 0])
+stopifnot(length(delta) == 1L, nrow(pars) == 2L, 0 %in% pars$gap,
+          length(target) == 1L, all(s3$uT == 0 & s3$uC == 0),
+          length(main$streams) == cfg$reps,
+          all(c(s3$gM, s3$gF) %in% axis_g))
+sM <- cfg$male
+sF <- sM + delta
+critical <- exp(qlogis(sM) - qlogis(sF))
+```
+
+## 2. Population calibration
+
+The population threshold is the pooled score quantile. For each group and slope, the intercept solves the target probability of censoring before death and the horizon. Equal Weibull shapes allow direct integration over the score.
+
+```{r s7-theory}
+# Split the normal integral at the screening threshold.
+nodes <- function(n = 64L) {
+  i <- seq_len(n - 1L)
+  J <- matrix(0, n, n)
+  J[cbind(i, i + 1L)] <- i / sqrt(4*i^2 - 1)
+  e <- eigen(J + t(J), symmetric = TRUE)
+  rule <- function(l, r) {
+    s <- (l + r + (r - l)*e$values)/2
+    data.frame(s = s, w = (r - l)*e$vectors[1, ]^2*dnorm(s))
+  }
+  cut <- qnorm(1 - cfg$cap)
+  z <- rbind(rule(-9, cut), rule(cut, 9))
+  z$A <- z$s >= cut
+  stopifnot(abs(sum(z$w*z$A) - cfg$cap) < 1e-10)
+  z
+}
+z <- nodes()
+root <- function(f, lo, hi) uniroot(f, c(lo, hi), tol = 1e-11)$root
+
+profile_g <- function(a, b, truth) {
+  h <- exp(a + b*z$s)
+  d <- -expm1(-h)
+  E <- function(x) sum(z$w*x)
+  stopifnot(abs(E(d) - cfg$mort) < 1e-8, abs(E(z$A*d)/E(d) - truth) < 1e-8)
+  function(g) {
+    c0 <- exp(g*z$s)
+    joint <- function(c) -expm1(-h - c)/(h + c)
+    cens <- function(u) {
+      c <- exp(u)*c0
+      E(c*joint(c))
+    }
+    u <- root(function(u) cens(u) - target, -18, 5)
+    o <- h*joint(exp(u)*c0)
+    r1 <- E(z$A*o)/E(z$A*d)
+    r0 <- E((1-z$A)*o)/E((1-z$A)*d)
+    c(g = g, intercept = u, cens = cens(u), se = E(z$A*o)/E(o),
+      r1 = r1, r0 = r0, ratio = r1/r0)
+  }
+}
+p <- subset(pars, gap == delta)
+p0 <- subset(pars, gap == 0)
+stopifnot(p$aM == p0$aM, p$bM == p0$bM, p0$aF == p0$aM, p0$bF == p0$bM)
+male <- profile_g(p$aM, p$bM, sM)
+female <- profile_g(p$aF, p$bF, sF)
+curve_g <- function(fun, g) as.data.frame(do.call(rbind, lapply(g, fun)))
+M <- curve_g(male, axis_g)
+F1 <- curve_g(female, axis_g)
+stopifnot(max(abs(c(M$cens, F1$cens) - target)) < 1e-9)
+```
+
+## 3. Continuous population boundary
+
+The relative ascertainment ratio compares selected and unselected deaths in women versus men. The boundary solves R = Rcrit for a positive true gap.
+
+```{r s7-boundary}
+log_margin <- function(m, f) {
+  log(female(f)["ratio"]) - log(male(m)["ratio"]) - log(critical)
+}
+stopifnot(all(diff(M$se) < 0), all(diff(F1$se[F1$g >= 0]) < 0),
+          min(F1$se[F1$g <= 0]) > max(M$se))
+end_m <- root(function(m) log_margin(m, limit), -limit, limit)
+cut_f <- function(m) root(function(f) log_margin(m, f), 0, limit)
+sym <- root(function(t) log_margin(-t, t), 0, limit)
+mb <- seq(-limit, end_m, length.out = 201L)
+boundary <- data.frame(gM = mb, gF = c(vapply(mb[-length(mb)], cut_f, 0.0), limit))
+stopifnot(max(abs(mapply(log_margin, boundary$gM, boundary$gF))) < 1e-8)
+
+# Include exact off-grid thresholds in the paired simulations.
+anchors <- c(-limit, -limit/2, 0, limit/4)
+cross <- data.frame(gM = c(anchors, -sym, end_m),
+                    gF = c(vapply(anchors, cut_f, 0.0), sym, limit))
+cross$HR_M <- exp(cross$gM)
+cross$HR_F <- exp(cross$gF)
+M7 <- curve_g(male, unique(c(axis_g, cross$gM)))
+F7 <- curve_g(female, unique(c(axis_g, cross$gF)))
+knitr::kable(cross, digits = 5)
+```
+
+## 4. Paired simulations
+
+Each replication reuses the original Step 6A participant-level random draws and pooled selection. Group-specific counts are computed once per slope and combined within replication. The two true gaps share the male event model.
+
+```{r s7-paired}
+streams <- main$streams
+sim_group <- function(s, A, logC, t, tab) {
+  D <- t <= 1
+  y <- logC - log(pmin(t, 1))
+  stopifnot(any(D))
+  out <- vapply(seq_len(nrow(tab)), function(j) {
+    lost <- y < tab$intercept[j] + tab$g[j]*s
+    O <- D & !lost
+    c(sum(O & A)/sum(O), mean(lost))
+  }, numeric(2))
+  c(mean(A[D]), out[1, ], out[2, ])
+}
+
+one_rep <- function(i) {
+  assign(".Random.seed", streams[[i]], envir = .GlobalEnv)
+  n <- cfg$n
+  f <- rbinom(n, 1, .5) == 1
+  S <- rnorm(n)
+  invisible(rnorm(n))  # Preserve the latent U draw from Step 6A.
+  Et <- rexp(n)
+  logC <- log(rexp(n))
+  A <- order(order(-S, seq_len(n))) <= round(n*cfg$cap)
+  # Times on the shared cumulative baseline hazard scale.
+  t0 <- Et/exp(p$aM + p$bM*S)
+  t1 <- Et[f]/exp(p$aF + p$bF*S[f])
+  c(sim_group(S[!f], A[!f], logC[!f], t0[!f], M7),
+    sim_group(S[f], A[f], logC[f], t0[f], M),
+    sim_group(S[f], A[f], logC[f], t1, F7))
+}
+
+run_grid <- function(workers) {
+  ids <- seq_len(cfg$reps)
+  if (workers <= 1L) return(lapply(ids, one_rep))
+  cl <- parallel::makeCluster(workers)
+  on.exit(parallel::stopCluster(cl))
+  parallel::clusterExport(cl, c("cfg","p","M","M7","F7","streams","one_rep","sim_group"),
+                          envir = environment())
+  parallel::parLapply(cl, ids, one_rep)
+}
+workers <- max(1L, min(6L, parallel::detectCores() - 1L), na.rm = TRUE)
+draws <- do.call(rbind, run_grid(workers))
+stopifnot(all(is.finite(draws)))
+unpack <- function(offset, tab) {
+  k <- nrow(tab)
+  j <- offset + 1L
+  list(full = draws[, j], se = draws[, j + seq_len(k), drop = FALSE],
+       cen = draws[, j + k + seq_len(k), drop = FALSE], tab = tab)
+}
+men <- unpack(0, M7)
+women0 <- unpack(1 + 2*nrow(M7), M)
+women1 <- unpack(2 + 2*(nrow(M7) + nrow(M)), F7)
+```
+
+## 5. Population and finite-sample results
+
+Gaps, bias and their Monte Carlo standard errors are in percentage points. Error probabilities are proportions. Exact zero estimates count as ties. Directional outcomes use all paired replications as the denominator and are undefined at a zero true gap.
+
+```{r s7-surface}
+summarise_grid <- function(pairs, women, truth) {
+  i <- match(pairs$gM, men$tab$g)
+  j <- match(pairs$gF, women$tab$g)
+  stopifnot(!anyNA(i), !anyNA(j))
+  pop <- women$tab$se[j] - men$tab$se[i]
+  ratio <- women$tab$ratio[j]/men$tab$ratio[i]
+  crit <- exp(qlogis(sM) - qlogis(sM + truth))
+  stopifnot(max(abs(qlogis(women$tab$se[j]) - qlogis(men$tab$se[i]) -
+                    log(ratio/crit))) < 1e-8)
+  full <- women$full - men$full
+  out <- t(vapply(seq_along(i), function(k) {
+    d <- women$se[, j[k]] - men$se[, i[k]]
+    c(mean_pp = 100*mean(d), bias_mcse = 100*sd(d)/sqrt(length(d)),
+      reversal = mean(d < 0), induced = mean(full > 0 & d < 0),
+      recovery = mean(full < 0 & d > 0), tie = mean(d == 0))
+  }, numeric(6)))
+  if (truth == 0) out[, c("reversal","induced","recovery")] <- NA_real_
+  ans <- data.frame(pairs, truth_pp = 100*truth, R = ratio, Rcrit = crit,
+                    pop_pp = 100*pop, pop_bias = 100*(pop - truth),
+                    pop_reversal = if (truth > 0) pop < -1e-10 else NA,
+                    out, cenM = colMeans(men$cen)[i], cenF = colMeans(women$cen)[j])
+  ans$bias <- ans$mean_pp - ans$truth_pp
+  ans$rev_mcse <- sqrt(ans$reversal*(1 - ans$reversal)/(cfg$reps - 1))
+  ans$induced_mcse <- sqrt(ans$induced*(1 - ans$induced)/(cfg$reps - 1))
+  ans
+}
+pairs <- expand.grid(gM = axis_g, gF = axis_g)
+null <- summarise_grid(pairs, women0, 0)
+positive <- summarise_grid(pairs, women1, delta)
+on_boundary <- summarise_grid(cross, women1, delta)
+stopifnot(max(abs(on_boundary$pop_pp)) < 1e-7,
+          all(is.na(null$reversal)), all(positive$pop_reversal == (positive$R < critical)))
+knitr::kable(on_boundary[c("gM","gF","R","pop_pp","mean_pp","bias_mcse",
+                            "reversal","rev_mcse","induced","recovery")], digits = 5)
+```
+
+## 6. Agreement with the fixed S3 scenarios
+
+```{r s7-verify}
+# Compare individual pairs before comparing summary measures.
+for (k in seq_len(nrow(s3))) {
+  h <- s3[k, ]
+  w <- if (h$gap == 0) women0 else women1
+  i <- match(h$gM, men$tab$g)
+  j <- match(h$gF, w$tab$g)
+  ref <- subset(main$raw, scenario == h$scenario & gap == h$gap & method == "M1")
+  ref <- ref[order(ref$rep_id), ]
+  stopifnot(identical(ref$rep_id, seq_len(cfg$reps)),
+            max(abs(ref$full - (w$full - men$full))) < 1e-12,
+            max(abs(ref$seF - w$se[, j]), abs(ref$seM - men$se[, i])) < 1e-12,
+            max(abs(ref$cenF - w$cen[, j]), abs(ref$cenM - men$cen[, i])) < 1e-12)
+}
+s3$truth_pp <- 100*s3$gap
+check <- merge(s3[c("scenario","truth_pp","gM","gF","naive")],
+               rbind(null, positive), by = c("truth_pp","gM","gF"))
+check <- check[order(check$truth_pp, check$scenario), ]
+stopifnot(nrow(check) == nrow(s3), max(abs(check$naive*100 - check$pop_pp)) < 1e-7)
+knitr::kable(check[c("scenario","truth_pp","gM","gF","R","pop_pp",
+                     "mean_pp","bias","reversal","induced","recovery")],
+             digits = 4, row.names = FALSE)
+
+symmetric <- subset(positive, abs(gM + gF) < 1e-10 & gF >= 0)
+knitr::kable(symmetric[c("gM","gF","R","pop_pp","mean_pp","bias","reversal",
+                         "induced","recovery")], digits = 4, row.names = FALSE)
+```
+
+## 7. Independent large-sample check
+
+Use the original Weibull generator on a new random stream and the fixed population cutoff. The three settings share random draws for paired comparisons. The standard error here refers to the reference-sample gap.
+
+```{r s7-reference}
+eval(parse(text = main$engine))
+ref_seed <- cfg$seed + 71L
+ref_n <- 5000000L
+chunk <- 100000L
+reference_gap <- function(t) {
+  pm <- male(-t)
+  pf <- female(t)
+  h <- subset(s3, gap == delta)[1, ]
+  h$gM <- -t
+  h$gF <- t
+  h$cm <- pm[["intercept"]]
+  h$cf <- pf[["intercept"]]
+  set.seed(ref_seed, kind = "L'Ecuyer-CMRG", normal.kind = "Inversion",
+           sample.kind = "Rejection")
+  count <- vapply(seq(1L, ref_n, by = chunk), function(i) {
+    d <- generate(h, cfg, min(chunk, ref_n - i + 1L))
+    f <- d$G[d$O] == 1
+    a <- d$S[d$O] >= qnorm(1 - cfg$cap)
+    c(sum(f), sum(!f), sum(f & a), sum(!f & a))
+  }, numeric(4))
+  n <- rowSums(count)
+  se <- n[3:4]/n[1:2]
+  data.frame(t = t, pop_pp = 100*(pf[["se"]] - pm[["se"]]),
+             ref_pp = 100*(se[1] - se[2]),
+             ref_se_pp = 100*sqrt(sum(se*(1 - se)/n[1:2])))
+}
+reference <- do.call(rbind, lapply(sym + c(-.1, 0, .1), reference_gap))
+knitr::kable(reference, digits = 5)
+
+diagnostics <- data.frame(
+  grid_cells = nrow(positive), reversed = sum(positive$pop_reversal),
+  prob_over_half = sum(positive$reversal > .5),
+  max_abs_gap_error_pp = max(abs(positive$mean_pp - positive$pop_pp)),
+  max_boundary_residual = max(abs(mapply(log_margin, boundary$gM, boundary$gF))),
+  min_censoring = min(positive$cenM, positive$cenF, null$cenF),
+  max_censoring = max(positive$cenM, positive$cenF, null$cenF)
+)
+knitr::kable(diagnostics, digits = 7)
+```
+
+## 8. Fixed slope contrasts and boundary plots
+
+The contrast below holds the difference between female and male coefficients fixed. All coefficients are log hazard ratios for censoring per one standard deviation of the score.
+
+```{r s7-contrasts}
+equal_diff <- subset(positive, abs(gF - gM - limit) < 1e-10)
+rows <- round(seq(1, nrow(equal_diff), length.out = 5))
+knitr::kable(equal_diff[rows, c("gM","gF","R","pop_pp","mean_pp","reversal","induced")],
+             digits = 4, row.names = FALSE)
+```
+
+The maps show the unadjusted estimator for a true female-minus-male gap of +5 percentage points (pp), 20% screening capacity and 20% censoring in each group. The line is the population zero-gap contour. The circle marks equal and opposite slopes.
+
+```{r s7-figures, fig.width=11, fig.height=7, dpi=125, out.width="100%"}
+draw_map <- function() {
+  old <- par(mar = rep(0, 4), xaxs = "i", yaxs = "i", family = "sans")
+  on.exit(par(old))
+  plot.new()
+  plot.window(c(0, 11), c(0, 7))
+  ink <- "#14273B"
+  lab <- "#31485B"
+  side <- 4.29
+  y0 <- 1.86
+  ticks <- seq(-limit, limit, length.out = 5)
+  unit <- function(x) side*(x + limit)/(2*limit)
+  panel <- function(x0, label, value, colors, breaks, suffix) {
+    pal <- colorRampPalette(colors, space = "Lab")(256)
+    mat <- matrix(value, nrow = length(axis_g))
+    ind <- 1 + round(255*(mat - min(breaks))/diff(range(breaks)))
+    stopifnot(all(ind >= 1 & ind <= 256))
+    img <- matrix(pal[ind], nrow = nrow(ind))
+    h <- side/(2*(length(axis_g) - 1))
+    clip(x0, x0 + side, y0, y0 + side)
+    rasterImage(as.raster(t(img[, ncol(img):1])), x0-h, y0-h,
+                x0+side+h, y0+side+h, interpolate = FALSE)
+    for (line in c("white", ink)) {
+      lines(x0+unit(boundary$gM), y0+unit(boundary$gF), col = line,
+            lwd = if (line == "white") 4.8 else 2.4)
+    }
+    points(x0+unit(-sym), y0+unit(sym), pch = 21, bg = "white",
+           col = ink, lwd = 2, cex = 1.35)
+    clip(0, 11, 0, 7)
+    rect(x0, y0, x0+side, y0+side, border = lab, lwd = .7)
+    text(x0, 6.65, label, adj = 0, font = 2, col = ink, cex = 1.16)
+    segments(x0+unit(ticks), y0, x0+unit(ticks), y0-.06, col = lab)
+    segments(x0, y0+unit(ticks), x0-.06, y0+unit(ticks), col = lab)
+    text(x0+unit(ticks), y0-.19, ticks, col = lab, cex = .9)
+    text(x0-.12, y0+unit(ticks), ticks, adj = 1, col = lab, cex = .9)
+    text(x0+side/2, 1.36, "Male censoring coefficient", col = ink)
+    text(x0-.66, y0+side/2, "Female censoring coefficient", srt = 90, col = ink)
+    rasterImage(as.raster(matrix(pal, nrow = 1)), x0, .92, x0+side, 1.065)
+    text(seq(x0, x0+side, length.out = length(breaks)), .755,
+         paste0(breaks, suffix), cex = .88, col = lab)
+  }
+  bias_limit <- 2*ceiling(max(abs(positive$bias))/2)
+  prob_limit <- 20*ceiling(max(positive$reversal)*5)
+  panel(.92, "A   Bias in the sensitivity gap (pp)", positive$bias,
+        c("#A03417","#EC9266","#FFF8EE","#66B7C3","#105582"),
+        seq(-bias_limit,bias_limit,length.out = 5), "")
+  panel(6.36, "B   Probability of direction reversal", 100*positive$reversal,
+        c("#F5F7E1","#AEDBCD","#4EA7AD","#345F91","#2D1659"),
+        seq(0,prob_limit,length.out = 5), "%")
+  segments(.92,.285,1.38,.285, lwd = 2.4, col = ink)
+  text(1.52,.285, "Zero population gap after censoring", adj = 0, col = ink, cex = .92)
+  points(6.48,.285, pch = 21, bg = "white", col = ink, lwd = 2, cex = 1.2)
+  text(6.7,.285,sprintf("Equal and opposite slopes (%+.3f, %+.3f)", -sym, sym),
+       adj = 0, col = ink, cex = .92)
+}
+draw_map()
+```
+
+Along the equal-and-opposite path, the female coefficient is positive and the male coefficient is negative. The dashed line denotes the population threshold. The denominator for both probabilities is all repetitions.
+
+```{r s7-curves, fig.width=11, fig.height=4.6, dpi=125, out.width="100%"}
+draw_profile <- function() {
+  old <- par(mfrow = c(1,2), mar = c(4.3,4.1,2.3,1), mgp = c(2.5,.7,0),
+             las = 1, bty = "l", family = "sans", col.axis = "#31485B",
+             col.lab = "#14273B", col = "#14273B", tcl = -.25)
+  on.exit(par(old))
+  x <- symmetric$gF
+  label <- "Absolute censoring coefficient"
+  for (j in 1:2) {
+    y <- if (j == 1) symmetric$pop_pp else 100*symmetric$reversal
+    alt <- if (j == 1) symmetric$mean_pp else 100*symmetric$induced
+    ylim <- if (j == 1) range(pretty(c(y, alt))) else c(0, 100)
+    plot(x, y, type = "n", xlab = label, ylim = ylim, xaxs = "r",
+         ylab = if (j == 1) "Female minus male (pp)" else "Probability (%)")
+    title(if (j == 1) "A   Observed sensitivity gap" else "B   Reversal probability",
+          adj = 0, cex.main = 1.12, line = .8)
+    abline(h = axTicks(2), col = "#E0E7ED")
+    abline(v = sym, lty = 2, col = "#44505E", lwd = 1.5)
+    if (j == 1) abline(h = 0, col = "#7A8793", lty = 3)
+    lines(x, y, col = "#105582", lwd = 2.6)
+    if (j == 2) lines(x, alt, col = "#AD411A", lwd = 2.1)
+    sel <- seq(1, length(x), by = 2)
+    points(x[sel], alt[sel], pch = 21, col = "#AD411A", bg = "white", cex = .8)
+    labs <- if (j == 1) c("Population", "Simulation mean") else
+      c("All direction errors", "Censoring-induced reversals")
+    legend(if (j == 1) "bottomleft" else "topleft", labs, bty = "n",
+           lwd = c(2.6, if (j == 1) NA else 2.1), lty = c(1, if (j == 1) NA else 1),
+           pch = c(NA,21), pt.bg = "white", col = c("#105582","#AD411A"), cex = .83)
+    text(sym+.015*limit, ylim[2]-.065*diff(ylim), sprintf("%.4f",sym),
+         adj = 0, cex = .9)
+  }
+}
+draw_profile()
+```
+
+## 9. Export
+
+```{r s7-export}
+export_plot <- function(name, height, fun) {
+  jpeg(file.path(path, name), width = 11, height = height, units = "in",
+       res = 400, quality = 100)
+  on.exit(dev.off())
+  fun()
+}
+export_plot("07_reversal_heatmap.jpeg", 7, draw_map)
+export_plot("07_reversal_profile.jpeg", 4.6, draw_profile)
+
+reversal <- list(
+  cfg = cfg, main_key = main$cache_key, target = target, slopes = axis_g,
+  critical = critical, symmetric_threshold = sym, end_m = end_m,
+  boundary = boundary, on_boundary = on_boundary, positive = positive, null = null,
+  symmetric = symmetric, equal_diff = equal_diff, check = check,
+  reference = reference, ref_n = ref_n, ref_seed = ref_seed,
+  diagnostics = diagnostics, men = men, women0 = women0, women1 = women1,
+  session = sessionInfo()
+)
+saveRDS(reversal, file.path(path, "07_reversal_analysis.rds"))
+```
