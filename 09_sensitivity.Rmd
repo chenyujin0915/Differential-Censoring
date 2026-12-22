@@ -1,0 +1,693 @@
+---
+title: "Step 9. Quantitative sensitivity analysis"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Frozen inputs and reproducible batches
+
+Place this document in the project root. The derived folder supplies the Step 1 cohort, Step 3 model, Step 4 reference, Step 6A simulation and Step 8 experiment. N5000 also supplies the +5 pp cell of SA3.
+
+| Analysis | Contrast |
+|:--|:--|
+| SA1 | Cap10, Main and Cap30 |
+| SA2 | N2000, N5000 and N10000 |
+| SA3 | D-5, D0, N5000 and D10 |
+| SA4 | G10, G and H |
+| SA5 | M4, P99 and P95 within G and H |
+| SA6 | NoInt versus M4 in G and H, M4 versus Hinge in NL |
+| SA7 | Main versus NoSex |
+| SA8 | Main versus Complete |
+| SA9 | Strict excludes deaths in month 60, Inclusive adds deaths from month 61 at month 60 |
+| SA10 | U0, U0.35, U0.7 and U1.05 |
+
+```{r s9-input, message=FALSE}
+library(survival)
+library(parallel)
+path <- "derived"
+get9 <- function(id) readRDS(file.path(path,paste0(id,".rds")))
+s6 <- get9("06A_simulation_main")
+s8 <- get9("08_nhanes_experiment")
+ref <- get9("04_reference")
+cfg <- s6$cfg
+tau <- ref$horizon
+cap <- ref$screening$target
+stopifnot(identical(s8$reference,ref$reference),s8$cfg$tau == tau,
+          cfg$cap == cap, length(s6$streams) == cfg$reps,
+          length(s8$streams) == s8$cfg$B)
+workers <- max(1L,min(6L,detectCores()-1L),na.rm=TRUE)
+bind9 <- function(x) {
+  d <- do.call(rbind,x)
+  rownames(d) <- NULL
+  d
+}
+batch9 <- function(k) {
+  d <- bind9(lapply(parts[[k]],worker9))
+  tmp <- tempfile(tmpdir = dirname(dest[k]))
+  saveRDS(d,tmp,compress = FALSE)
+  stopifnot(file.rename(tmp,dest[k]))
+  k
+}
+run9 <- function(label,B,size,fun,vars) {
+  parts <- split(seq_len(B),ceiling(seq_len(B)/size))
+  worker9 <- fun
+  obj <- mget(vars,envir = parent.frame(),inherits = TRUE)
+  simplify <- function(x) if (is.function(x)) list(formals(x),body(x)) else x
+  hash <- digest::digest(list(label,B,size,body(batch9),body(fun),lapply(obj,simplify),
+                              getRversion(),packageVersion("survival")))
+  folder <- file.path(path,"09_batches",label,hash)
+  dir.create(folder,recursive = TRUE,showWarnings = FALSE)
+  dest <- file.path(folder,sprintf("%03d.rds",seq_along(parts)))
+  todo <- which(!file.exists(dest))
+  if (length(todo)) {
+    cl <- makeCluster(min(workers,length(todo)))
+    on.exit(stopCluster(cl))
+    clusterEvalQ(cl,library(survival))
+    clusterExport(cl,c(vars,"parts","worker9","batch9","bind9","dest"),envir=environment())
+    invisible(parLapplyLB(cl,todo,batch9,chunk.size=1L))
+  }
+  bind9(lapply(dest,readRDS))
+}
+```
+
+## 2. SA2, SA3 and SA10. Simulation
+
+Use Step 6A streams and estimators. Vary sample size or the true gap under S3b. Vary both coefficients of the same latent standard normal variable under S4. Keep marginal mortality, sensitivity targets and censoring rates fixed during recalibration.
+
+```{r s9-calibration}
+# Population calibration from Step 5.
+grid_normal <- function(cap, n = 48L) {
+  i <- seq_len(n - 1L)
+  J <- matrix(0, n, n)
+  J[cbind(i, i + 1L)] <- i / sqrt(4 * i^2 - 1)
+  e <- eigen(J + t(J), symmetric = TRUE)
+  rule <- function(a, b) {
+    x <- (a + b + (b - a) * e$values) / 2
+    data.frame(x = x, w = (b - a) * e$vectors[1, ]^2 * dnorm(x))
+  }
+  q <- qnorm(1 - cap)
+  z <- rbind(rule(-9, q), rule(q, 9))
+  u <- rule(-9, 9)
+  j <- expand.grid(s = seq_len(nrow(z)), u = seq_len(nrow(u)))
+  data.frame(S = z$x[j$s], U = u$x[j$u], A = z$x[j$s] >= q,
+             w = z$w[j$s] * u$w[j$u])
+}
+
+root <- function(f, lo = -18, hi = 5) uniroot(f, c(lo, hi), tol = 1e-11)$root
+prob <- function(h) -expm1(-h)
+
+calibrate <- function(cfg, sc, nquad = 48L) {
+  z <- grid_normal(cfg$cap, nquad)
+  stopifnot(abs(sum(z$w) - 1) < 1e-10, abs(sum(z$w*z$A) - cfg$cap) < 1e-10)
+  E <- function(x) sum(z$w * x)
+
+  event <- function(target, u) {
+    intercept <- function(b) root(function(a)
+      E(prob(exp(a + b*z$S + u*z$U))) - cfg$mort)
+    b <- root(function(b) {
+      p <- prob(exp(intercept(b) + b*z$S + u*z$U))
+      E(z$A*p) / E(p) - target
+    }, -1, 4)
+    c(a = intercept(b), b = b)
+  }
+
+  one <- function(gap, j) {
+    s <- sc[j, ]
+    M <- event(cfg$male, s$uT)
+    F <- event(cfg$male + gap, s$uT)
+    hm <- exp(M[1] + M[2]*z$S + s$uT*z$U)
+    hf <- exp(F[1] + F[2]*z$S + s$uT*z$U)
+    # Equal Weibull shapes give closed-form competing event probabilities.
+    calc <- function(h, g, a) {
+      c0 <- exp(a + g*z$S + s$uC*z$U)
+      joint <- prob(h + c0) / (h + c0)
+      d <- prob(h)
+      o <- h * joint
+      c(mort = E(d), se = E(z$A*d)/E(d), cens = E(c0*joint),
+        naive = E(z$A*o)/E(o), r1 = E(z$A*o)/E(z$A*d),
+        r0 = E((1-z$A)*o)/E((1-z$A)*d))
+    }
+    ca <- function(h, g, p) {
+      if (p == 0) return(-Inf)
+      root(function(a) calc(h, g, a)["cens"] - p)
+    }
+    if (s$scenario == "S1") {
+      cm <- cf <- root(function(a)
+        (calc(hm, 0, a)["cens"] + calc(hf, 0, a)["cens"])/2 - s$pM)
+    } else {
+      cm <- ca(hm, s$gM, s$pM)
+      cf <- ca(hf, s$gF, s$pF)
+    }
+    m <- calc(hm, s$gM, cm)
+    f <- calc(hf, s$gF, cf)
+    R <- (f["r1"]/f["r0"]) / (m["r1"]/m["r0"])
+    critical <- exp(qlogis(m["se"]) - qlogis(f["se"]))
+    stopifnot(max(abs(c(m["mort"], f["mort"]) - cfg$mort)) < 1e-8,
+              abs(m["se"] - cfg$male) < 1e-8,
+              abs(f["se"] - m["se"] - gap) < 1e-8,
+              abs(qlogis(f["naive"])-qlogis(m["naive"])-log(R/critical)) < 1e-8)
+    if (s$scenario == "S1") {
+      stopifnot(abs((m["cens"] + f["cens"])/2 - s$pM) < 1e-8)
+    } else {
+      stopifnot(max(abs(c(m["cens"] - s$pM, f["cens"] - s$pF))) < 1e-8)
+    }
+    data.frame(gap, s, aM=M[1], bM=M[2], aF=F[1], bF=F[2], cm, cf,
+               cenM=m["cens"], cenF=f["cens"], naive=f["naive"]-m["naive"],
+               r1M=m["r1"], r0M=m["r0"], r1F=f["r1"], r0F=f["r0"],
+               R, critical, row.names = NULL)
+  }
+  out <- do.call(rbind, lapply(cfg$gaps, function(g)
+    do.call(rbind, lapply(seq_len(nrow(sc)), function(j) one(g, j)))))
+  rownames(out) <- NULL
+  out
+}
+
+# Use the stored Step 6A functions from this project.
+generate <- function(p, cfg, n = cfg$n) {
+  G <- rbinom(n, 1, .5)
+  S <- rnorm(n)
+  U <- rnorm(n)
+  ht <- exp(ifelse(G == 1, p$aF + p$bF*S, p$aM + p$bM*S) + p$uT*U)
+  hc <- exp(ifelse(G == 1, p$cf + p$gF*S, p$cm + p$gM*S) + p$uC*U)
+  T <- cfg$tau * (rexp(n)/ht)^(1/cfg$shape)
+  C <- cfg$tau * (rexp(n)/hc)^(1/cfg$shape)
+  data.frame(G, S, time = pmin(T, C, cfg$tau), L = as.integer(C < pmin(T, cfg$tau)),
+             O = T <= pmin(C, cfg$tau), D = T <= cfg$tau, hc)
+}
+
+screen <- function(d, cap) {
+  k <- round(nrow(d) * cap)
+  d$A <- integer(nrow(d))
+  d$A[order(-d$S, seq_len(nrow(d)))[seq_len(k)]] <- 1L
+  d[order(d$time, -d$L), ]
+}
+# Data are sorted by time. Use survival immediately before each death.
+km_weight <- function(d, strata, i) {
+  w <- numeric(nrow(d))
+  for (j in split(seq_len(nrow(d)), strata)) {
+    first <- match(d$time[j], d$time[j])
+    surv <- cumprod(1 - d$L[j]/rev(seq_along(j)))
+    w[j] <- 1/c(1, surv)[first]
+  }
+  w[i]
+}
+
+cox_weight <- function(d, i) {
+  x <- cbind(G = d$G, S = d$S, GS = d$G*d$S)
+  fit <- coxph.fit(x, Surv(d$time, d$L), strata = NULL, offset = NULL,
+                   init = NULL, control = coxph.control(eps = 1e-11), weights = NULL,
+                   method = "breslow", rownames = NULL, resid = FALSE)
+  if (anyNA(fit$coefficients)) stop("Singular censoring model")
+  rr <- exp(fit$linear.predictors)
+  risk <- rev(cumsum(rev(rr)))
+  first <- match(d$time, d$time)
+  H <- c(0, cumsum(d$L/risk[first]))[first[i]]
+  exp(H * rr[i])
+}
+
+estimate <- function(d, cfg) {
+  d <- screen(d, cfg$cap)
+  i <- which(d$O)
+  W <- matrix(1, length(i), 5, dimnames = list(NULL, paste0("M", 1:5)))
+  issue <- rep("", ncol(W))
+  if (any(d$L == 1)) {
+    W[, 2] <- km_weight(d, d$G, i)
+    W[, 3] <- km_weight(d, d$G + 2*d$A, i)
+    cw <- tryCatch(cox_weight(d, i), warning = conditionMessage, error = conditionMessage)
+    if (is.character(cw)) {
+      issue[4] <- cw
+      cw <- NA_real_
+    }
+    W[, 4] <- cw
+  }
+  W[, 5] <- exp(d$hc[i] * (d$time[i]/cfg$tau)^cfg$shape)
+  f <- d$G == 1
+  stats <- function(j) {
+    w <- W[j, , drop = FALSE]
+    den <- colSums(w)
+    list(se = colSums(w * d$A[i[j]])/den, ess = den^2/colSums(w^2))
+  }
+  F <- stats(f[i])
+  M <- stats(!f[i])
+  fullF <- mean(d$A[f & d$D])
+  fullM <- mean(d$A[!f & d$D])
+  bad <- !is.finite(F$se - M$se) | !is.finite(F$ess + M$ess)
+  issue[bad & issue == ""] <- "Invalid weights or empty death stratum"
+  q <- function(x) if (length(x) && all(is.finite(x))) quantile(x, .99) else NA_real_
+  data.frame(method = colnames(W), fullF, fullM, full = fullF - fullM,
+             seF = F$se, seM = M$se, est = F$se - M$se,
+             mort = mean(d$D), cenF = mean(d$L[f]), cenM = mean(d$L[!f]),
+             nF = sum(f[i]), nM = sum(!f[i]), essF = F$ess, essM = M$ess,
+             p99 = apply(W, 2, q), max_w = apply(W, 2, max),
+             issue, row.names = NULL)
+}
+pos <- max(cfg$gaps)
+anchor <- subset(s6$parameters,scenario == "S3b" & gap == pos)
+latent <- subset(s6$parameters,scenario == "S4" & gap == pos)
+fields <- c("scenario","pM","pF","gM","gF","uT","uC")
+cal9 <- function(p,gaps) {
+  cc <- cfg
+  cc$gaps <- gaps
+  calibrate(cc,p[fields])
+}
+gaps <- c(-.05,0,pos,.10)
+sizes <- c(2000L,cfg$n,10000L)
+u <- latent$uT*c(0,.5,1,1.5)
+stopifnot(nrow(anchor)==1L,nrow(latent)==1L,latent$uC==latent$uT)
+pU <- latent[rep(1,length(u)),fields]
+pU$uT <- pU$uC <- u
+sim_grid <- rbind(
+  data.frame(id=paste0("N",sizes),n=sizes,anchor[rep(1,length(sizes)),]),
+  data.frame(id=paste0("D",100*gaps),n=cfg$n,cal9(anchor,gaps)),
+  data.frame(id=paste0("U",u),n=cfg$n,cal9(pU,pos)))
+rownames(sim_grid) <- NULL
+sim_grid$reuse <- with(sim_grid, n == cfg$n & gap %in% cfg$gaps &
+                         (scenario == "S3b" | uT == latent$uT))
+sim_grid <- subset(sim_grid,id != paste0("D",100*pos))
+stopifnot(!anyDuplicated(sim_grid$id),max(abs(sim_grid$cenF-sim_grid$pF))<1e-8)
+knitr::kable(sim_grid[c("id","n","gap","uT","uC","cenF","cenM","naive","R","reuse")],digits=5)
+```
+
+```{r s9-sim}
+sim_streams <- s6$streams
+fresh <- subset(sim_grid,!reuse)
+sim_draw <- function(b) {
+  bind9(lapply(seq_len(nrow(fresh)),function(j) {
+    p <- fresh[j,]
+    assign(".Random.seed",sim_streams[[b]],envir=.GlobalEnv)
+    x <- estimate(generate(p,cfg,p$n),cfg)
+    data.frame(id=p$id,rep_id=b,x)
+  }))
+}
+sim_new <- run9("sim",cfg$reps,25L,sim_draw,
+                c("fresh","cfg","sim_streams","generate","estimate","screen",
+                  "km_weight","cox_weight"))
+old <- bind9(lapply(which(sim_grid$reuse),function(j) {
+  p <- sim_grid[j,]
+  z <- s6$raw[s6$raw$scenario == p$scenario & s6$raw$gap == p$gap,]
+  data.frame(id=p$id,z[setdiff(names(sim_new),"id")])
+}))
+sim_raw <- rbind(sim_new,old)
+stopifnot(!anyDuplicated(sim_raw[c("id","rep_id","method")]),
+          nrow(sim_raw)==nrow(sim_grid)*cfg$reps*5L,
+          all(table(sim_raw$id,sim_raw$method)==cfg$reps))
+print(table(sim_raw$method,sim_raw$issue))
+```
+
+## 3. SA1 and SA7 to SA9. Alternative screening rules and endpoints
+
+Refit the prediction model in the development cohort for sex exclusion and complete cases. Use the same weighted Breslow partial likelihood as in Step 3. Recompute the screening list in the corresponding validation sample. Keep the original risk score for the artificial censoring process and its adjustment. For months 60 and 61, change event classification at the fixed horizon, keeping the original list.
+
+```{r s9-models}
+s1 <- get9("01_cohort")
+s3 <- get9("03_cox_model")
+v <- ref$validation
+dev <- subset(s1$cohort,split == "development")
+val <- s1$cohort[match(v$SEQN,s1$cohort$SEQN),]
+stopifnot(identical(val$SEQN,v$SEQN),all(val$weight==v$weight),
+          all(val$death_5y==v$death_5y),all(val$time_cox==v$time_cox),
+          max(dev$cycle)<min(val$cycle),all(val$complete_case==complete.cases(val[s1$predictors])))
+# Development-only spline basis and missing indicators from Step 3.
+rcs_terms <- function(x, k) {
+  stopifnot(length(k) == 4L, all(diff(k) > 0))
+  h <- function(a) pmax(x - a, 0)^3
+  term <- function(a) {
+    (h(a) - h(k[3]) * (k[4] - a) / (k[4] - k[3]) +
+       h(k[4]) * (k[3] - a) / (k[4] - k[3])) / (k[4] - k[1])^2
+  }
+  cbind(term(k[1]), term(k[2]))
+}
+
+prepare <- function(x, p) {
+  stopifnot(all(x$sex %in% p$sex_levels),
+            all(is.na(x$smoking) | x$smoking %in% p$smoke_levels))
+  x$sex <- factor(x$sex, levels = p$sex_levels)
+  x$smoking <- factor(x$smoking, levels = p$smoke_levels)
+  for (v in c("bmi", "sbp", "smoking")) {
+    miss <- is.na(x[[v]])
+    x[[paste0(v, "_mis")]] <- as.integer(miss)
+    x[[v]][miss] <- p[[v]]
+  }
+  for (v in c("age", "bmi")) {
+    b <- rcs_terms(x[[v]], p$knots[[v]])
+    x[paste0(v, "_nl", 1:2)] <- as.data.frame(b)
+  }
+  stopifnot(!anyNA(x))
+  x
+}
+
+refit <- function(drop_sex=FALSE,cc=FALSE) {
+  d <- if (cc) dev[dev$complete_case,] else dev
+  p <- s3$prep
+  if (cc) {
+    for (nm in c("age","bmi")) {
+      j <- order(d[[nm]])
+      cum <- cumsum(d$weight[j])/sum(d$weight)
+      p$knots[[nm]] <- vapply(c(.05,.35,.65,.95),function(a)
+        d[[nm]][j[which(cum>=a)[1]]],0.0)
+    }
+  }
+  tr <- prepare(d[c("time_cox","death_5y","weight",s1$predictors)],p)
+  fv <- formula(s3$fit)
+  environment(fv) <- environment()
+  if (drop_sex) fv <- update(fv,. ~ . - sex)
+  if (cc) fv <- update(fv,. ~ . - bmi_mis - sbp_mis - smoking_mis)
+  fit <- coxph(fv,data=tr,weights=weight/mean(weight),ties="breslow",
+               robust=FALSE,na.action=na.fail)
+  stopifnot(all(is.finite(coef(fit))))
+  use <- !cc | val$complete_case
+  lp <- rep(NA_real_,nrow(val))
+  lp[use] <- predict(fit,newdata=prepare(val[use,s1$predictors],p),
+                     type="lp",reference="sample")
+  list(lp=lp,beta=coef(fit),knots=p$knots,n=nrow(d))
+}
+check <- refit()
+stopifnot(max(abs((check$lp-mean(check$lp))-(v$lp-mean(v$lp))))<1e-6)
+no_sex <- refit(drop_sex=TRUE)
+cc <- refit(cc=TRUE)
+w <- v$weight/mean(v$weight)
+f <- v$sex == "Female"
+tt <- v$time_cox
+death <- v$death_5y == 1
+rank9 <- function(score,capacity=cap) {
+  j <- order(-score,v$SEQN,na.last=NA)
+  last <- which(cumsum(w[j]) > capacity*sum(w[j]))[1]
+  seq_along(score) %in% j[seq_len(last)]
+}
+stopifnot(all(rank9(v$lp)==v$selected),all(rank9(check$lp)==v$selected))
+A <- cbind(Main=v$selected,Cap10=rank9(v$lp,.10),Cap30=rank9(v$lp,.30),
+           NoSex=rank9(no_sex$lp),Complete=rank9(cc$lp),
+           Strict=v$selected,Inclusive=v$selected)
+D <- matrix(death,nrow(A),ncol(A),dimnames=dimnames(A))
+D[,"Strict"] <- death & val$PERMTH_EXM < tau
+D[,"Inclusive"] <- death | (val$MORTSTAT==1 & val$PERMTH_EXM==tau+1)
+eligible <- matrix(TRUE,nrow(A),ncol(A),dimnames=dimnames(A))
+eligible[,"Complete"] <- val$complete_case
+refs <- bind9(lapply(colnames(A),function(nm) {
+  use <- eligible[,nm]
+  j <- D[,nm] & use
+  rate <- function(g) weighted.mean(A[g,nm],w[g])
+  a <- rate(j & f)
+  b <- rate(j & !f)
+  data.frame(rule=nm,n=sum(use),deaths=sum(j),capacity=rate(use),seF=a,seM=b,
+             ref_pp=100*(a-b),Rtip=exp(qlogis(a)-qlogis(b)))
+}))
+stopifnot(abs(refs$ref_pp[1]-100*ref$reference[["gap"]])<1e-10)
+knitr::kable(refs,digits=5)
+```
+
+## 4. SA4 to SA6. Censoring severity, truncation and misspecification
+
+G10, G and H share opposite risk slopes. The nonlinear stress test adds a female-specific hinge above one score SD. Estimate G immediately before death. Cap IPCW among all observed deaths before multiplying by survey weights. The interaction omission uses additive sex and score terms.
+
+```{r s9-hazards}
+S <- (v$lp-s8$cfg$score_center)/s8$cfg$score_sd
+X <- cbind(Female=as.numeric(f),score=S,interaction=f*S)
+hinge <- f*pmax(S-1,0)
+Xnl <- cbind(X,hinge=hinge)
+shape <- s8$cfg$shape
+pG <- subset(s8$design,scenario=="G")
+pH <- subset(s8$design,scenario=="H")
+stopifnot(pG$gF==pH$gF,pG$gM==pH$gM,pG$pF==pG$pM,pH$pF==pH$pM)
+experiments <- data.frame(id=c("G10","G","H","NL"),
+                          target=c(.10,pG$pF,pH$pF,pG$pF),extra=c(0,0,0,.75))
+rates9 <- vapply(seq_len(nrow(experiments)),function(k) {
+  eta <- ifelse(f,pG$gF,pG$gM)*S+experiments$extra[k]*hinge
+  for (j in list(f,!f)) {
+    target <- experiments$target[k]
+    loss <- function(a) weighted.mean(-expm1(-exp(a+eta[j])*(tt[j]/tau)^shape),w[j])
+    a <- uniroot(function(a) loss(a)-target,c(-20,8),tol=1e-12)$root
+    stopifnot(abs(loss(a)-target)<1e-9)
+    eta[j] <- eta[j]+a
+  }
+  exp(eta)
+},numeric(nrow(v)))
+colnames(rates9) <- experiments$id
+streams8 <- s8$streams
+# Weighted Breslow engine from Step 8.
+rsum <- function(x) rev(cumsum(rev(x)))
+cox_w <- function(y, L, wt, x, i, eps) {
+  fit <- coxph.fit(x, cbind(y,L), strata = NULL, offset = NULL, init = NULL,
+                   control = coxph.control(eps = eps, toler.chol = min(1e-12,eps/10)),
+                   weights = wt, method = "breslow", rownames = NULL, resid = FALSE)
+  stopifnot(all(is.finite(fit$coefficients)))
+  rr <- exp(fit$linear.predictors)
+  first <- match(y, y)
+  risk <- rsum(wt*rr)
+  H <- c(0, cumsum(wt*L/risk[first]))[first[i]]
+  exp(H*rr[i])
+}
+safe_cox <- function(y, L, wt, x, i) {
+  run <- function(eps) tryCatch(cox_w(y,L,wt,x,i,eps),
+                                warning = conditionMessage, error = conditionMessage)
+  out <- run(1e-10)
+  retried <- is.character(out)
+  if (retried) out <- run(1e-13)
+  if (is.character(out)) return(list(w = rep(NA_real_, length(i)), retry = TRUE, issue = out))
+  list(w = out, retry = retried, issue = "")
+}
+
+nh_draw <- function(b) {
+  assign(".Random.seed",streams8[[b]],envir=.GlobalEnv)
+  E <- rexp(length(w))
+  one <- function(sc,rules="Main",use=rep(TRUE,length(w))) {
+    C <- tau*(E/rates9[,sc])^(1/shape)
+    y <- pmin(tt,C)
+    j <- which(use)
+    j <- j[order(y[j])]
+    L <- as.integer(C[j]<tt[j])
+    obs <- which(!L & rowSums(D[j,rules,drop=FALSE])>0)
+    idx <- j[obs]
+    wt <- w[j]
+    fit <- function(x) {
+      a <- safe_cox(y[j],L,wt,x[j,,drop=FALSE],obs)
+      if (nzchar(a$issue) || any(!is.finite(a$w))) stop("Check fit: ",sc," / ",b," ",a$issue)
+      a$w
+    }
+    ip <- fit(X)
+    W <- cbind(M1=1,M4=ip)
+    if (rules[1]=="Main" && sc %in% c("G","H")) {
+      cut <- quantile(ip[D[idx,"Main"]],c(.99,.95))
+      W <- cbind(W,P99=pmin(ip,cut[1]),P95=pmin(ip,cut[2]),NoInt=fit(X[,1:2]))
+    }
+    if (sc=="NL") W <- cbind(W,Hinge=fit(Xnl))
+    cf <- weighted.mean(L[f[j]],wt[f[j]])
+    cm <- weighted.mean(L[!f[j]],wt[!f[j]])
+    bind9(lapply(rules,function(nm) {
+      keep <- D[idx,nm]
+      i <- idx[keep]
+      ipw <- W[keep,,drop=FALSE]
+      if (nm!="Main") ipw <- ipw[,c("M1","M4"),drop=FALSE]
+      group <- function(g) {
+        a <- ipw[g,,drop=FALSE]*w[i[g]]
+        den <- colSums(a)
+        list(se=colSums(a*A[i[g],nm])/den,ess=den^2/colSums(a^2))
+      }
+      F <- group(f[i])
+      M <- group(!f[i])
+      data.frame(id=sc,rule=nm,method=colnames(ipw),rep_id=b,cenF=cf,cenM=cm,
+                 seF=F$se,seM=M$se,est=F$se-M$se,essF=F$ess,essM=M$ess,
+                 max_w=apply(ipw,2,max),row.names=NULL)
+    }))
+  }
+  rbind(one("G",setdiff(colnames(A),"Complete")),
+        one("G","Complete",eligible[,"Complete"]),one("G10"),one("H"),one("NL"))
+}
+```
+
+```{r s9-nhanes}
+nh_raw <- run9("nhanes",s8$cfg$B,10L,nh_draw,
+               c("streams8","w","f","tau","rates9","shape","tt","A","D","X","Xnl",
+                 "eligible","rsum","cox_w","safe_cox"))
+stopifnot(!anyDuplicated(nh_raw[c("id","rule","method","rep_id")]),
+          all(is.finite(nh_raw$est)),all(is.finite(nh_raw$max_w)),
+          all(nh_raw$max_w>=1-1e-10))
+key8 <- subset(nh_raw,rule=="Main" & id %in% c("G","H") & method %in% c("M1","M4"))
+check8 <- merge(key8,s8$raw,by.x=c("id","method","rep_id"),
+                by.y=c("scenario","method","rep_id"))
+max_diff <- with(check8,max(abs(c(est-gap,seF.x-seF.y,seM.x-seM.y))))
+stopifnot(nrow(check8)==4*s8$cfg$B,max_diff < 1e-7)
+print(max_diff)
+knitr::kable(aggregate(cbind(cenF,cenM)~id+rule,subset(nh_raw,method=="M1"),mean),digits=5)
+```
+
+## 5. Tipping points
+
+R is the female-to-male ratio of selected versus unselected death ascertainment ratios. The adjusted female minus male log odds contrast equals log(Rtip/R). R determines the sign of the adjusted gap. Its magnitude in percentage points also requires a group-specific ascertainment ratio.
+
+```{r s9-tip}
+log_or <- function(a,b) qlogis(a)-qlogis(b)
+log_ref <- log_or(refs$seF[1],refs$seM[1])
+bs <- ref$bootstrap
+log_bs <- log_or(bs[,"sensitivity_Female"],bs[,"sensitivity_Male"])
+stopifnot(all(is.finite(log_bs)),abs(exp(-log_ref)-s8$critical_R)<1e-10)
+half <- qt((1+ref$settings$level)/2,ref$settings$df)*sd(log_bs)
+tip_ref <- data.frame(Rtip=exp(log_ref),lower=exp(log_ref-half),
+                      upper=exp(log_ref+half),forward_Rcrit=exp(-log_ref))
+knitr::kable(tip_ref,digits=6)
+assumed <- sort(unique(c(.50,.75,.90,1,exp(log_ref),1.10,1.25,1.50,2)))
+tip_grid <- data.frame(R=assumed,log_contrast=log_ref-log(assumed),
+                       adjusted_OR=exp(log_ref)/assumed)
+knitr::kable(tip_grid,digits=5)
+
+# Step 8 theoretical totals and replicate-specific observation thresholds.
+tip8 <- bind9(lapply(seq_len(nrow(s8$targets)),function(j) {
+  a <- s8$targets[j,]
+  d <- subset(s8$raw,scenario==a$scenario & method=="M1")
+  tip <- exp(log_or(d$seF,d$seM))
+  pop <- exp(log_or(a$theoryF,a$theoryM))
+  stopifnot(length(tip)==s8$cfg$B,all(is.finite(tip)),abs(log(pop/a$R)-log_ref)<1e-9)
+  data.frame(id=a$scenario,R=a$R,expected_totals_tip=pop,median_tip=median(tip),
+             q025=unname(quantile(tip,.025)),q975=unname(quantile(tip,.975)),
+             corrected_OR=pop/a$R)
+}))
+knitr::kable(tip8,digits=5)
+```
+
+## 6. Accuracy and direction
+
+The simulation target is the population sensitivity gap. The NHANES target is specific to each fixed screening rule and endpoint. Reversal is undefined for a zero target. MCSE describes simulation precision. The NHANES repetitions vary artificial censoring conditional on the fixed records.
+
+```{r s9-summary}
+mc <- function(x) sd(x)/sqrt(length(x))
+metrics <- function(d,target) {
+  g <- 100*d$est
+  e <- g-target
+  rev <- if (target==0) rep(NA_real_,length(g)) else 100*(g*target<0)
+  r <- sqrt(mean(e^2))
+  data.frame(B=length(g),target_pp=target,mean_pp=mean(g),bias_pp=mean(e),
+             mcse_bias=mc(e),rmse_pp=r,mcse_rmse=mc(e^2)/(2*r),sd_pp=sd(g),
+             rev_pct=mean(rev),mcse_rev=mc(rev),negative_pct=100*mean(g<0),
+             essF=mean(d$essF),essM=mean(d$essM),
+             median_peak=median(d$max_w),peak=max(d$max_w))
+}
+stopifnot(all(sim_raw$issue==""),all(is.finite(sim_raw$est)))
+sim_perf <- bind9(lapply(split(sim_raw,sim_raw[c("id","method")],drop=TRUE),function(d) {
+  p <- sim_grid[match(d$id[1],sim_grid$id),]
+  data.frame(p[c("id","n","gap","uT")],method=d$method[1],
+             full_pp=100*mean(d$full),cenF=mean(d$cenF),cenM=mean(d$cenM),
+             metrics(d,100*p$gap))
+}))
+nh_perf <- bind9(lapply(split(nh_raw,nh_raw[c("id","rule","method")],drop=TRUE),function(d) {
+  r <- refs[match(d$rule[1],refs$rule),]
+  data.frame(d[1,c("id","rule","method")],metrics(d,r$ref_pp),
+             biasF_pp=100*(mean(d$seF)-r$seF),biasM_pp=100*(mean(d$seM)-r$seM))
+}))
+stopifnot(all(nh_perf$B==s8$cfg$B),nrow(nh_perf)==2*nrow(refs)+13L,
+          all(sim_perf$B==cfg$reps),
+          max(abs(nh_perf$bias_pp-nh_perf$biasF_pp+nh_perf$biasM_pp))<1e-9)
+cols <- c("method","target_pp","mean_pp","bias_pp","mcse_bias","rmse_pp",
+          "mcse_rmse","rev_pct","mcse_rev")
+sim_perf <- sim_perf[order(match(sim_perf$id,sim_grid$id),sim_perf$method),]
+nh_perf <- nh_perf[order(match(nh_perf$id,experiments$id),match(nh_perf$rule,refs$rule),
+                         match(nh_perf$method,c("M1","M4","P99","P95","NoInt","Hinge"))),]
+knitr::kable(sim_perf[c("id",cols,"negative_pct")],digits=3,row.names=FALSE)
+knitr::kable(nh_perf[c("id","rule",cols)],digits=3,row.names=FALSE)
+knitr::kable(subset(nh_perf,rule=="Main",select=c(id,method,biasF_pp,biasM_pp,
+                   essF,essM,median_peak,peak)),digits=3,row.names=FALSE)
+```
+
+## 7. Paired changes and replication checks
+
+The comparison uses the same records and random numbers within each pair. Changes in reversal frequency are in percentage points. P99 and P95 denote upper caps on censoring weights. NoInt omits the sex by score interaction. Hinge includes the nonlinear term used in NL.
+
+```{r s9-check}
+paired9 <- function(sc,alt) {
+  d <- subset(nh_raw,id==sc & rule=="Main")
+  x <- merge(d[d$method==alt,],d[d$method=="M4",],by="rep_id")
+  stopifnot(nrow(x)==s8$cfg$B)
+  dg <- 100*(x$est.x-x$est.y)
+  dr <- 100*((x$est.x*refs$ref_pp[1]<0)-(x$est.y*refs$ref_pp[1]<0))
+  data.frame(id=sc,versus_M4=alt,change_pp=mean(dg),mcse=mc(dg),
+             reversal_change_pp=mean(dr),rev_mcse=mc(dr))
+}
+comparisons <- expand.grid(id=c("G","H"),alt=c("P99","P95","NoInt"),stringsAsFactors=FALSE)
+comparisons <- rbind(comparisons,data.frame(id="NL",alt="Hinge"))
+paired <- bind9(Map(paired9,comparisons$id,comparisons$alt))
+knitr::kable(paired,digits=4)
+# S4 without the latent factor recovers S3a under the same streams.
+u0 <- merge(subset(sim_raw,id=="U0"),subset(s6$raw,scenario=="S3a" & gap==pos),
+            by=c("method","rep_id"))
+stopifnot(nrow(u0)==5*cfg$reps,max(abs(u0$est.x-u0$est.y))<1e-8)
+# Recompute the reversal condition from observed weighted death ascertainment.
+check_ratio <- function(b,sc) {
+  assign(".Random.seed",streams8[[b]],envir=.GlobalEnv)
+  keep <- rexp(nrow(v)) >= rates9[,sc]*(tt/tau)^shape
+  r <- function(j) weighted.mean(keep[j],w[j])
+  out <- subset(nh_raw,id==sc & rep_id==b & method=="M1")
+  vapply(out$rule,function(nm) {
+    j <- eligible[,nm] & D[,nm]
+    a <- A[,nm]
+    R <- (r(j & f & a)/r(j & f & !a))/(r(j & !f & a)/r(j & !f & !a))
+    z <- out[out$rule==nm,]
+    log_or(z$seF,z$seM)-log(R)-log(refs$Rtip[refs$rule==nm])
+  },0.0)
+}
+audit_ids <- unique(c(1L,round(s8$cfg$B/2),s8$cfg$B,nh_raw$rep_id[which.max(nh_raw$max_w)]))
+residuals9 <- unlist(lapply(audit_ids,function(b) lapply(experiments$id,check_ratio,b=b)))
+checks9 <- c(step8_max_difference=max_diff,step6_max_difference=max(abs(u0$est.x-u0$est.y)),
+             identity_max_residual=max(abs(residuals9)))
+stopifnot(all(checks9<1e-7))
+print(checks9)
+```
+
+## 8. Tipping-point figure and export
+
+Panel A treats the Step 4 estimates as hypothetical observed sensitivities. The band uses the design-based standard error of the log odds ratio from the Step 4 PSU replicates, with R fixed. Panel B displays variation from imposed censoring in Step 8.
+
+```{r s9-figure, fig.width=11, fig.height=5.9, out.width="100%"}
+tip_plot <- function() {
+  old <- par(mfrow=c(1,2),mar=c(5,4.9,4.4,1.4),las=1,
+             family="sans",fg="#263D52",col.axis="#263D52",col.lab="#263D52")
+  on.exit(par(old))
+  ink <- "#1D3955"
+  blue <- "#215F91"
+  orange <- "#AD4325"
+  teal <- "#137269"
+  r <- seq(min(assumed),max(assumed),length.out=501)
+  y <- log_ref-log(r)
+  plot(r,y,type="n",ylim=range(y)+c(-half,half),xlab="",ylab="",bty="n",xaxs="i")
+  abline(h=axTicks(2),col="#E6EBEF")
+  polygon(c(r,rev(r)),c(y+half,rev(y-half)),col="#DCEAF4",border=NA)
+  abline(h=0,col=ink)
+  abline(v=tip_ref$Rtip,col=orange,lty=2,lwd=1.4)
+  lines(r,y,col=blue,lwd=2.5)
+  points(tip_ref$Rtip,0,pch=19,col=orange,cex=1.2)
+  text(tip_ref$Rtip,.75,sprintf("R tip = %.3f",tip_ref$Rtip),pos=4,col=orange,cex=.92)
+  mtext("A    NHANES reference",3,2.4,adj=0,font=2,cex=1.12,col=ink)
+  mtext("Shading shows the pointwise 95% survey interval",3,.75,adj=0,cex=.80,col=ink)
+  mtext("Assumed ascertainment ratio, R",1,2.8,cex=.92)
+  mtext("Adjusted log odds ratio (women vs men)",2,3.1,las=0,cex=.87)
+  at <- rev(seq_len(nrow(tip8)))
+  plot(NA,xlim=range(pretty(c(tip8$R,tip8$q025,tip8$q975))),ylim=c(.5,max(at)+.5),
+       yaxt="n",xlab="",ylab="",bty="n",yaxs="i")
+  axis(2,at=at,labels=tip8$id,tick=FALSE)
+  abline(h=at,col="#E6EBEF")
+  abline(v=1,col="#627386",lty=2)
+  segments(tip8$q025,at+.10,tip8$q975,at+.10,col=blue,lwd=2)
+  points(tip8$median_tip,at+.10,col=blue,pch=19,cex=1.05)
+  points(tip8$R,at-.10,col=teal,pch=17,cex=1.05)
+  mtext("B    Imposed censoring",3,2.4,adj=0,font=2,cex=1.12,col=ink)
+  mtext("Intervals span the central 95% of censoring draws",3,.75,adj=0,cex=.80,col=ink)
+  mtext("Relative ascertainment ratio",1,2.7,cex=.92)
+  mtext("Step 8 scenario",2,2.4,las=0,cex=.87)
+  legend("bottomright",legend=c("Median R tip","Imposed R"),pch=c(19,17),
+         col=c(blue,teal),bty="n",cex=.91)
+}
+jpeg(file.path(path,"09_tipping_point.jpeg"),width=11,height=5.9,units="in",
+     res=400,quality=100)
+tryCatch(tip_plot(),finally=dev.off())
+tip_plot()
+```
+
+```{r s9-save}
+s9 <- list(tip_ref=tip_ref,tip_grid=tip_grid,tip8=tip8,refs=refs,paired=paired,
+           simulation=list(grid=sim_grid,performance=sim_perf,raw=sim_raw,cfg=cfg),
+           nhanes=list(design=experiments,performance=nh_perf,raw=nh_raw,
+                       no_sex=no_sex,complete_case=cc,cfg=s8$cfg),
+           checks=checks9,session=sessionInfo())
+saveRDS(s9,file.path(path,"09_sensitivity.rds"))
+```

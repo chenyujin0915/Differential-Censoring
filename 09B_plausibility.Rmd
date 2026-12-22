@@ -1,0 +1,461 @@
+---
+title: "Step 9B. Empirical plausibility and interpretation"
+output:
+  html_document:
+    theme: null
+    highlight: tango
+    mathjax: null
+---
+
+## 1. Fixed cohort and supplemental design
+
+This exploratory extension holds the Step 4 screening list fixed. The slope pairs are sensitivity settings per pooled weighted SD of the frozen Cox linear predictor. For each pair we calibrate censoring separately by sex to the Step 8 G target. B and G are replication checks.
+
+```{r s9b-data, message=FALSE}
+library(survival)
+library(parallel)
+path <- "derived"
+load_b <- function(id) readRDS(file.path(path,paste0(id,".rds")))
+ref <- load_b("04_reference")
+s8 <- load_b("08_nhanes_experiment")
+s9 <- load_b("09_sensitivity")
+v <- ref$validation
+z <- load_b("01_cohort")$cohort
+z <- z[match(v$SEQN,z$SEQN),]
+n <- nrow(v)
+w <- v$weight/mean(v$weight)
+female <- v$sex=="Female"
+death <- v$death_5y==1
+hit <- v$selected
+t0 <- v$time_cox
+tau <- ref$horizon
+shape <- s8$cfg$shape
+streams <- s8$streams
+B <- length(streams)
+S <- (v$lp-s8$cfg$score_center)/s8$cfg$score_sd
+X <- cbind(Female=as.numeric(female),score=S,interaction=female*S)
+sens <- function(g,u=w) weighted.mean(hit[g & death],u[g & death])
+baseF <- sens(female)
+baseM <- sens(!female)
+gap0 <- baseF-baseM
+tip <- exp(qlogis(baseF)-qlogis(baseM))
+target <- subset(s8$design,scenario=="G")$pF
+strong <- s8$cfg$strong
+stopifnot(!anyDuplicated(v$SEQN),identical(z$SEQN,v$SEQN),all(z$weight==v$weight),
+          all(z$time_cox==t0),all(z$death_5y==v$death_5y),all(is.finite(z$age)),
+          all(w>0),identical(ref$reference,s8$reference),B==s8$cfg$B,
+          all(hit==(v$risk_5y>=ref$screening$cutoff)),abs(gap0-ref$reference["gap"])<1e-12,
+          abs(tip-s9$tip_ref$Rtip)<1e-10,abs(1/tip-s8$critical_R)<1e-10,
+          abs(weighted.mean(S,w))<1e-9,abs(weighted.mean(S^2,w)-1)<1e-9,
+          gap0>0,all(t0>0 & t0<=tau),length(target)==1L)
+bind_b <- function(x) {
+  d <- do.call(rbind,x)
+  rownames(d) <- NULL
+  d
+}
+```
+
+## 2. Calibration and forward boundary
+
+W uses the age and sex hazard ratios for formal withdrawal in Whitehall II (Mein et al., 2012, Table 5, doi:10.1186/1471-2288-12-164). We restrict the age gradient to the recruitment range of 35 to 55 years. The hazards stay flat outside this range. W borrows two coefficients only and uses a pooled censoring target. B uses a common hazard as in Step 8. Z uses sex-specific intercepts and zero slopes.
+
+```{r s9b-calibration}
+external <- list(age_hr=1.08,female_hr=.63,age_range=c(35,55))
+age_w <- pmin(pmax(z$age,external$age_range[1]),external$age_range[2])
+age_w <- age_w-mean(external$age_range)
+Xage <- cbind(Female=as.numeric(female),age=age_w)
+design <- data.frame(id=c("B","Z","D10","D25","D50","G","Same","Unequal","Mirror","W"),
+                     gF=c(0,0,.10,.25,.50,strong,.25,.50,-.25,NA),
+                     gM=c(0,0,-.10,-.25,-.50,-strong,.25,.25,.25,NA))
+calibrate <- function(id,gF,gM) {
+  eta <- if (id=="W") log(external$age_hr)*age_w + log(external$female_hr)*female else
+    ifelse(female,gF,gM)*S
+  h <- exp(eta)*(t0/tau)^shape
+  solve_a <- function(j) uniroot(function(a)
+    weighted.mean(-expm1(-exp(a)*h[j]),w[j])-target,c(-20,8),tol=1e-12)$root
+  pooled <- id %in% c("W","B")
+  if (pooled) {
+    aF <- aM <- solve_a(seq_len(n))
+  } else {
+    aF <- solve_a(female)
+    aM <- solve_a(!female)
+  }
+  rate <- exp(ifelse(female,aF,aM)+eta)
+  keep <- exp(-rate*(t0/tau)^shape)
+  obs <- function(j) weighted.mean(keep[j],w[j])
+  r1F <- obs(death & female & hit)
+  r0F <- obs(death & female & !hit)
+  r1M <- obs(death & !female & hit)
+  r0M <- obs(death & !female & !hit)
+  R <- (r1F/r0F)/(r1M/r0M)
+  F <- sens(female,w*keep)
+  M <- sens(!female,w*keep)
+  cenF <- 1-obs(female)
+  cenM <- 1-obs(!female)
+  stopifnot(abs(1-obs(seq_len(n))-target)<1e-9,
+            pooled || max(abs(c(cenF,cenM)-target))<1e-9,
+            abs(qlogis(F)-qlogis(M)-log(R*tip))<1e-10)
+  tab <- data.frame(id,gF,gM,hrF=exp(gF),hrM=exp(gM),aF,aM,cenF,cenM,
+                    r1F,r0F,r1M,r0M,R,theory_pp=100*(F-M))
+  list(tab=tab,rate=rate)
+}
+cal <- do.call(Map,c(list(f=calibrate),as.list(design)))
+targets <- bind_b(lapply(cal,"[[","tab"))
+rates <- do.call(cbind,lapply(cal,"[[","rate"))
+colnames(rates) <- design$id
+forward <- function(b) calibrate("curve",b,-b)$tab
+root_b <- uniroot(function(b) log(forward(b)$R*tip),c(0,strong),tol=1e-10)$root
+curve_b <- bind_b(lapply(sort(unique(c(seq(0,strong,length.out=101),root_b))),forward))
+stopifnot(abs(forward(root_b)$theory_pp)<1e-7,all(diff(curve_b$R)<0))
+knitr::kable(targets[c("id","gF","gM","hrF","hrM","cenF","cenM","R","theory_pp")],digits=5)
+knitr::kable(targets[c("id","r1F","r0F","r1M","r0M")],digits=5)
+```
+
+## 3. Paired follow-up experiments
+
+M1 uses survey weights alone. M2 estimates censoring survival within sex and M3 within sex by screening status. M4 uses the Step 8 sex by score Cox model. W also evaluates the Cox model using sex and bounded age (MA). We use censoring survival immediately before each death.
+
+```{r s9b-estimate}
+# All inputs below are sorted by observed time. Evaluate G just before each death.
+rsum <- function(x) rev(cumsum(rev(x)))
+km_w <- function(y, L, wt, strata, i) {
+  ans <- numeric(length(y))
+  for (j in split(seq_along(y), strata)) {
+    time <- y[j]
+    bin <- cumsum(c(TRUE, diff(time) != 0))
+    first <- !duplicated(time)
+    risk <- rsum(wt[j])[first]
+    loss <- as.vector(rowsum(wt[j]*L[j], bin, reorder = FALSE))
+    ans[j] <- c(1, cumprod(1 - loss/risk))[bin]
+  }
+  1/ans[i]
+}
+cox_w <- function(y, L, wt, x, i, eps) {
+  fit <- coxph.fit(x, cbind(y,L), strata = NULL, offset = NULL, init = NULL,
+                   control = coxph.control(eps = eps, toler.chol = min(1e-12,eps/10)),
+                   weights = wt, method = "breslow", rownames = NULL, resid = FALSE)
+  stopifnot(all(is.finite(fit$coefficients)))
+  rr <- exp(fit$linear.predictors)
+  first <- match(y, y)
+  risk <- rsum(wt*rr)
+  H <- c(0, cumsum(wt*L/risk[first]))[first[i]]
+  exp(H*rr[i])
+}
+safe_cox <- function(y, L, wt, x, i) {
+  run <- function(eps) tryCatch(cox_w(y,L,wt,x,i,eps),
+                                warning = conditionMessage, error = conditionMessage)
+  out <- run(1e-10)
+  retried <- is.character(out)
+  if (retried) out <- run(1e-13)
+  if (is.character(out)) return(list(w = rep(NA_real_, length(i)), retry = TRUE, issue = out))
+  list(w = out, retry = retried, issue = "")
+}
+
+estimate_b <- function(C,age_fit) {
+  y <- pmin(t0,C)
+  ord <- order(y)
+  y <- y[ord]
+  L <- as.integer(C[ord] < t0[ord])
+  wt <- w[ord]
+  f <- female[ord]
+  a <- hit[ord]
+  i <- which(death[ord] & L == 0L)
+  m4 <- safe_cox(y,L,wt,X[ord, , drop = FALSE],i)
+  W <- cbind(M1=1,M2=km_w(y,L,wt,f,i),M3=km_w(y,L,wt,f+2*a,i),M4=m4$w)
+  retry <- c(FALSE,FALSE,FALSE,m4$retry)
+  if (age_fit) {
+    ma <- safe_cox(y,L,wt,Xage[ord,,drop=FALSE],i)
+    W <- cbind(W,MA=ma$w)
+    retry <- c(retry,ma$retry)
+  }
+  stopifnot(all(is.finite(W)),all(W>=1-1e-9))
+  combined <- W*wt[i]
+  stats_g <- function(g) {
+    b <- combined[g,,drop=FALSE]
+    den <- colSums(b)
+    list(se=colSums(b*a[i[g]])/den,ess=den^2/colSums(b^2))
+  }
+  F <- stats_g(f[i])
+  M <- stats_g(!f[i])
+  data.frame(method=colnames(W),seF=F$se,seM=M$se,gap=F$se-M$se,
+             cenF=weighted.mean(L[f],wt[f]),cenM=weighted.mean(L[!f],wt[!f]),
+             essF=F$ess,essM=M$ess,peak=apply(W,2,max),retry=retry,row.names=NULL)
+}
+draw_b <- function(b) {
+  assign(".Random.seed",streams[[b]],envir=.GlobalEnv)
+  E <- rexp(n)
+  bind_b(lapply(colnames(rates),function(sc) {
+    C <- tau*(E/rates[,sc])^(1/shape)
+    data.frame(id=sc,rep_id=b,estimate_b(C,sc=="W"))
+  }))
+}
+```
+
+```{r s9b-run}
+workers <- max(1L,min(6L,detectCores()-1L),na.rm=TRUE)
+batches <- split(seq_len(B),ceiling(seq_len(B)/10))
+cache_key <- digest::digest(list(v,X,Xage,rates,streams,tau,shape,batches,
+                  lapply(list(draw_b,estimate_b,km_w,safe_cox,cox_w,rsum,bind_b),body),
+                  getRversion(),packageVersion("survival")))
+cache <- file.path(path,"09B_batches",cache_key)
+dir.create(cache,showWarnings=FALSE,recursive=TRUE)
+files <- file.path(cache,sprintf("batch_%03d.rds",seq_along(batches)))
+batch_b <- function(k) {
+  d <- bind_b(lapply(batches[[k]],draw_b))
+  tmp <- tempfile(tmpdir=dirname(files[k]))
+  saveRDS(d,tmp,compress=FALSE)
+  stopifnot(file.rename(tmp,files[k]))
+  k
+}
+run_b <- function() {
+  todo <- which(!file.exists(files))
+  if (!length(todo)) return(invisible(NULL))
+  if (workers==1L) return(invisible(lapply(todo,batch_b)))
+  cl <- makeCluster(min(workers,length(todo)))
+  on.exit(stopCluster(cl))
+  clusterEvalQ(cl,library(survival))
+  clusterExport(cl,c("files","batches","batch_b","bind_b","draw_b","estimate_b","rsum",
+                     "km_w","safe_cox","cox_w","rates","streams","tau","shape","t0",
+                     "n","w","female","death","hit","X","Xage"),envir=environment())
+  invisible(parLapplyLB(cl,todo,batch_b,chunk.size=1L))
+}
+run_b()
+raw <- bind_b(lapply(files,readRDS))
+stopifnot(nrow(raw)==B*(4*nrow(design)+1L),!anyDuplicated(raw[c("id","method","rep_id")]),
+          all(is.finite(raw$gap)),all(raw$essF>0),all(raw$essM>0))
+```
+
+## 4. Fixed-sample estimates and paired contrasts
+
+All differences use female minus male sensitivity in percentage points. Reversal compares each draw with the fixed Step 4 gap. The percentiles reflect artificial censoring only. The ratios of expected weighted totals in Section 2 need not equal the mean of replicate ratios.
+
+```{r s9b-summary}
+key <- c("id","method","rep_id")
+anchor8 <- subset(s8$raw,scenario %in% c("B","G") & method %in% paste0("M",1:4))
+anchor8$id <- anchor8$scenario
+replay <- merge(anchor8,raw,by=key)
+replay_error <- with(replay,max(abs(c(seF.x-seF.y,seM.x-seM.y,gap.x-gap.y))))
+stopifnot(nrow(replay)==8*B,replay_error<1e-7)
+mc <- function(x) sd(x)/sqrt(length(x))
+summ <- function(d) {
+  vgap <- 100*d$gap
+  e <- vgap-100*gap0
+  rev <- 100*(vgap*gap0<0)
+  data.frame(d[1,c("id","method")],runs=nrow(d),mean_pp=mean(vgap),
+    bias_pp=mean(e),mcse_pp=mc(e),rmse_pp=sqrt(mean(e^2)),
+    low_pp=unname(quantile(vgap,.025)),high_pp=unname(quantile(vgap,.975)),
+    reversed=sum(rev>0),rev_pct=mean(rev),rev_mcse=mc(rev),
+    biasF=100*(mean(d$seF)-baseF),biasM=100*(mean(d$seM)-baseM),
+    cenF=mean(d$cenF),cenM=mean(d$cenM),essF=mean(d$essF),essM=mean(d$essM),
+    max_ipcw=max(d$peak),retries=sum(d$retry))
+}
+perf <- bind_b(lapply(split(raw,raw[c("method","id")],drop=TRUE),summ))
+perf <- perf[order(match(perf$id,design$id),perf$method),]
+stopifnot(all(perf$runs==B),max(abs(with(perf,biasF-biasM-bias_pp)))<1e-9)
+display <- function(x) knitr::kable(x,digits=4,row.names=FALSE)
+display(subset(perf,method=="M1",select=c(id,cenF,cenM,mean_pp,mcse_pp,low_pp,high_pp,rev_pct)))
+display(perf[c("id","method","mean_pp","bias_pp","mcse_pp","rmse_pp","rev_pct","rev_mcse")])
+display(perf[c("id","method","biasF","biasM","essF","essM","max_ipcw","retries")])
+```
+
+```{r s9b-paired}
+paired <- bind_b(lapply(design$id,function(sc) {
+  z <- raw[raw$id==sc,]
+  d <- merge(z[z$method=="M1",],z[z$method=="M4",],by="rep_id")
+  stopifnot(nrow(d)==B)
+  diff <- 100*((d$gap.x*gap0<0)-(d$gap.y*gap0<0))
+  data.frame(id=sc,reduction_pp=mean(diff),mcse_pp=mc(diff),
+             corrected_pct=100*mean(d$gap.x*gap0<0 & d$gap.y*gap0>0),
+             new_error_pct=100*mean(d$gap.x*gap0>0 & d$gap.y*gap0<0))
+}))
+display(paired)
+```
+
+## 5. Population boundary versus finite-sample reversals
+
+Step 7 uses repeated population samples at a true five-point gap. NHANES uses a fixed validation cohort with the Step 4 gap. Each slope pair is (+b, -b).
+
+```{r s9b-compare}
+s6 <- load_b("06A_simulation_main")
+s6b <- load_b("06B_bootstrap_inference")
+s7 <- load_b("07_reversal_analysis")
+stopifnot(identical(s6$cache_key,s6b$main_key),identical(s6$cache_key,s7$main_key),
+          abs(s7$target-target)<1e-9)
+sym <- subset(targets,!is.na(gF) & gF>=0 & gF == -gM & id!="B")
+j <- vapply(sym$gF,function(b) which.min(abs(s7$symmetric$gF-b)),1L)
+sim <- s7$symmetric[j,]
+nh <- subset(perf,method=="M1")
+nh <- nh[match(sym$id,nh$id),]
+stopifnot(max(abs(sim$gF-sym$gF))<1e-9,max(abs(sim$gM-sym$gM))<1e-9)
+bridge <- data.frame(b=sym$gF,sim_target=sim$pop_pp,sim_mean=sim$mean_pp,
+                     sim_rev_pct=100*sim$reversal,nh_target=sym$theory_pp,
+                     nh_mean=nh$mean_pp,nh_rev_pct=nh$rev_pct)
+boundary <- data.frame(source=c("Step 7","NHANES"),
+  reference_pp=c(sim$truth_pp[1],100*gap0),Rcrit=c(s7$critical,1/tip),
+  b=c(s7$symmetric_threshold,root_b))
+boundary$hrF <- exp(boundary$b)
+boundary$hrM <- exp(-boundary$b)
+display(boundary)
+display(bridge)
+```
+
+## 6. Group-specific bias and interval errors
+
+Check the difference of group biases separately from the magnitude of each bias. The Step 6B wrong-direction event requires the entire two-sided 95% interval to fall on the wrong side of zero. For a zero true gap we report false positives instead.
+
+```{r s9b-inference}
+p <- s6$performance
+cancel <- subset(p,truth_pp==max(truth_pp) & scenario %in% c("S3b","S3c","S3d") &
+                   method %in% c("M1","M3","M4"),
+                 select=c(scenario,method,biasF,biasM,bias,mcse))
+stopifnot(max(abs(with(cancel,biasF-biasM-bias)))<1e-8)
+display(cancel)
+ci <- s6b$intervals
+stopifnot(all(ci$valid),all(ci$hi>=ci$lo),!anyDuplicated(ci[c("scenario","gap","method","rep_id")]))
+audit_ci <- function(d) {
+  g <- unique(d$gap)
+  stopifnot(length(g)==1L,nrow(d)==s6$cfg$reps)
+  wrong <- if (g>0) d$hi<0 else if (g<0) d$lo>0 else rep(NA,nrow(d))
+  fp <- if (g==0) d$lo>0 | d$hi<0 else rep(NA,nrow(d))
+  data.frame(scenario=d$scenario[1],method=d$method[1],truth_pp=100*g,n=nrow(d),
+    point_rev=if (g==0) NA_real_ else 100*mean(d$est*g<0),
+    wrong_n=sum(wrong),wrong_pct=100*mean(wrong),wrong_mcse=100*mc(wrong),
+    fp_n=sum(fp),fp_pct=100*mean(fp),fp_mcse=100*mc(fp),
+    coverage_pct=100*mean(d$lo<=g & d$hi>=g))
+}
+inference <- bind_b(lapply(split(ci,ci[c("method","scenario","gap")],drop=TRUE),audit_ci))
+test <- merge(inference,s6b$performance,by=c("scenario","method","truth_pp"))
+stopifnot(nrow(test)==nrow(inference),max(abs(test$coverage-test$coverage_pct))<1e-9,
+          max(abs(test$wrong_dir-test$wrong_pct),na.rm=TRUE)<1e-9,
+          max(abs(test$false_positive-test$fp_pct),na.rm=TRUE)<1e-9)
+display(subset(inference,truth_pp!=0,select=c(scenario,method,n,truth_pp,point_rev,
+                                              wrong_n,wrong_pct,wrong_mcse,coverage_pct)))
+display(subset(inference,truth_pp==0,select=c(scenario,method,n,fp_n,fp_pct,fp_mcse,coverage_pct)))
+```
+
+## 7. Interpreting the reverse tipping point
+
+Here the reference sensitivities serve as hypothetical observed values. Each r is the probability of observing the death among true deaths in a specified group. The subscripts 1 and 0 indicate selected and unselected. These examples specify all four probabilities, so the adjusted percentage-point gap is identified under the stated assumptions.
+
+```{r s9b-tipping}
+tip_row <- function(label,r1F,r0F,r1M,r0M) {
+  p <- c(r1F,r0F,r1M,r0M)
+  stopifnot(all(p>0 & p<=1))
+  qF <- r1F/r0F
+  qM <- r1M/r0M
+  F <- plogis(qlogis(baseF)-log(qF))
+  M <- plogis(qlogis(baseM)-log(qM))
+  R <- qF/qM
+  stopifnot(abs(qlogis(F)-qlogis(M)-log(tip/R))<1e-10)
+  data.frame(label,r1F,r0F,r1M,r0M,R,adjustedF=F,adjustedM=M,gap_pp=100*(F-M))
+}
+examples <- rbind(tip_row("Neutral",.80,.80,.90,.90),
+                  tip_row("Below",.86,.80,.90,.90),
+                  tip_row("Threshold",.80*tip,.80,.90,.90),
+                  tip_row("Above",.88,.80,.90,.90),
+                  tip_row("Male contrast",.90,.90,.80,.88),
+                  tip_row("Stronger",.96,.80,.90,.90))
+stopifnot(abs(examples$gap_pp[examples$label=="Threshold"])<1e-9)
+display(examples)
+display(s9$tip_ref)
+```
+
+## 8. Independent numerical checks
+
+Recalculate all four original estimators plus the age model where applicable, using standard survival functions for one draw per setting and every retried fit.
+
+```{r s9b-validation}
+audit_b <- function(sc,b) {
+  assign(".Random.seed",streams[[b]],envir=.GlobalEnv)
+  C <- tau*(rexp(n)/rates[,sc])^(1/shape)
+  y <- pmin(t0,C)
+  loss <- C<t0
+  i <- which(death & !loss)
+  km <- function(group) {
+    ip <- numeric(n)
+    for (j in split(seq_len(n),group)) {
+      sf <- survfit(Surv(y[j],loss[j])~1,weights=w[j],timefix=FALSE,se.fit=FALSE)
+      k <- j[death[j] & !loss[j]]
+      ip[k] <- 1/c(1,sf$surv)[1+findInterval(y[k],sf$time,left.open=TRUE)]
+    }
+    ip[i]
+  }
+  cw <- function(x) {
+    fit <- coxph(Surv(y,loss)~x,weights=w,ties="breslow",robust=FALSE,
+                 control=coxph.control(timefix=FALSE,eps=1e-12,toler.chol=1e-14))
+    h <- basehaz(fit,centered=TRUE)
+    H <- c(0,h$hazard)[1+findInterval(y[i],h$time,left.open=TRUE)]
+    exp(H*exp(fit$linear.predictors[i]))
+  }
+  ip <- cbind(M1=1,M2=km(female),M3=km(interaction(female,hit)),M4=cw(X))
+  if (sc=="W") ip <- cbind(ip,MA=cw(Xage))
+  rate <- function(j) apply(ip,2,function(z) weighted.mean(hit[i[j]],z[j]*w[i[j]]))
+  d <- raw[raw$id==sc & raw$rep_id==b,]
+  d <- d[match(colnames(ip),d$method),]
+  data.frame(id=sc,rep_id=b,max_diff=max(abs(c(rate(female[i])-d$seF,
+                                                rate(!female[i])-d$seM))))
+}
+sel <- unique(raw[raw$rep_id==1L | raw$retry,c("id","rep_id")])
+audit <- bind_b(Map(audit_b,sel$id,sel$rep_id))
+stopifnot(max(audit$max_diff)<1e-7)
+print(c(rows=nrow(raw),retries=sum(raw$retry),step8_error=replay_error,
+        independent_error=max(audit$max_diff)))
+```
+
+## 9. Boundary and direction under paired censoring
+
+```{r s9b-plot,fig.width=11,fig.height=5.7,out.width="100%"}
+plot_b <- function() {
+  old <- par(mfrow=c(1,2),mar=c(4.5,4.7,4.3,1.4),las=1,family="sans",
+             col.axis="#243B50",col.lab="#243B50",fg="#243B50")
+  on.exit(par(old))
+  pal <- c(M1="#AE4324",M3="#187561",M4="#245793")
+  ticks <- seq(0,strong,length.out=5)
+  panel <- function(ylim,label,title,note) {
+    plot(NA,xlim=c(-.015,strong+.015),ylim=ylim,axes=FALSE,xaxs="i",xlab="",ylab="")
+    ytick <- axTicks(2)
+    abline(h=ytick,col="#E0E6EC")
+    abline(v=root_b,lty=3,col="#516474",lwd=1.6)
+    axis(1,at=ticks)
+    axis(2,at=ytick)
+    mtext("Censoring log hazard per SD (women +b, men -b)",1,2.65,cex=.83)
+    mtext(label,2,2.8,las=0,cex=.88)
+    mtext(title,3,2.4,adj=0,font=2,cex=1.05)
+    mtext(note,3,.8,adj=0,cex=.78)
+  }
+  panel(range(curve_b$theory_pp,s7$symmetric$pop_pp)+c(-.5,.5),
+        "Sensitivity gap (percentage points)","A    Direction boundary",
+        "Lines use ratios of expected event totals")
+  abline(h=0,col="#293D51",lwd=1.2)
+  abline(v=s7$symmetric_threshold,col="#516474",lty=3,lwd=1.6)
+  lines(curve_b$gF,curve_b$theory_pp,col=pal[1],lwd=2.3)
+  lines(s7$symmetric$gF,s7$symmetric$pop_pp,col=pal[3],lwd=2.3)
+  points(boundary$b,c(0,0),pch=19,col=pal[c(3,1)])
+  text(root_b,0,sprintf("%.3f",root_b),pos=3,cex=.86,col=pal[1])
+  text(s7$symmetric_threshold,0,sprintf("%.3f",s7$symmetric_threshold),pos=3,cex=.86,col=pal[3])
+  legend("bottomleft",c("NHANES","Simulation"),lty=1,col=pal[c(1,3)],
+         lwd=2.3,bg="white",box.col=NA,cex=.88)
+  panel(c(-3,103),"Reversals (% of draws)","B    NHANES direction reversals",
+        sprintf("%s paired draws per point, reference gap %+.2f pp",B,100*gap0))
+  for (k in names(pal)) {
+    d <- perf[perf$method==k,]
+    y <- d$rev_pct[match(sym$id,d$id)]
+    lines(sym$gF,y,type="o",pch=c(M1=16,M3=17,M4=1)[k],lwd=1.8,
+          cex=1.05,col=pal[k])
+  }
+  legend("topleft",legend=c("M1   Observed","M3   Sex and selection","M4   Sex and score"),
+         col=pal,pch=c(16,17,1),lwd=1.8,bg="white",box.col=NA,cex=.82)
+}
+jpeg(file.path(path,"09B_boundary.jpeg"),width=11,height=5.7,units="in",res=400,quality=100)
+tryCatch(plot_b(),finally=dev.off())
+plot_b()
+```
+
+```{r s9b-save}
+out_b <- list(cfg=s8$cfg,external=external,reference=ref$reference,tip_ref=s9$tip_ref,
+              targets=targets,curve=curve_b,boundary=boundary,bridge=bridge,raw=raw,
+              performance=perf,paired=paired,bias_by_sex=cancel,inference=inference,
+              examples=examples,audit=audit,replay_error=replay_error,cache_key=cache_key,
+              session=sessionInfo())
+saveRDS(out_b,file.path(path,"09B_plausibility.rds"))
+```
