@@ -1,0 +1,695 @@
+---
+title: "Differential censoring and five-year screening sensitivity"
+output:
+  html_document:
+    theme: null
+    mathjax: null
+---
+
+Place this file beside `derived/` and knit in RStudio. By default this version exports six JPEGs to `output/` and leaves the Word documents untouched. Set `figures_only <- FALSE` to regenerate all nine files. Install `ragg` for the preferred JPEG device. All results come from saved analyses.
+
+```{r aoe-input, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, error = FALSE, cache = FALSE)
+figures_only <- TRUE
+# Resolve both directories once, even if the working directory changes later.
+input <- knitr::current_input(dir = TRUE)
+root <- if (length(input) && nzchar(input)) dirname(input) else getwd()
+if (!dir.exists(file.path(root, "derived"))) root <- getwd()
+root <- normalizePath(root, winslash = "/", mustWork = TRUE)
+src <- file.path(root, "derived")
+out <- file.path(root, "output")
+if (!dir.exists(src)) stop("Missing input directory: ", src, call. = FALSE)
+if (!dir.exists(out) && !dir.create(out, recursive = TRUE))
+  stop("Cannot create output directory: ", out, call. = FALSE)
+if (file.access(out, 2) != 0) stop("Cannot write to: ", out, call. = FALSE)
+
+files <- c("Main_tables.docx", "Supplementary_tables.docx", "Figure_captions.docx",
+           paste0("Figure_", c(1:3, paste0("S", 1:3)), ".jpeg"))
+chunks <- paste0("aoe-", rep(c("main-tables", "sensitivity", "captions",
+                               "graphics", "supp-graphics"), c(1, 1, 1, 3, 3)))
+check_outputs <- function(names = files) {
+  paths <- file.path(out, names)
+  bytes <- file.size(paths)
+  status <- ifelse(!file.exists(paths), "Missing",
+            ifelse(dir.exists(paths), "Directory instead of file",
+            ifelse(!is.finite(bytes) | file.access(paths, 4) != 0, "Unreadable",
+            ifelse(bytes == 0, "Empty", "OK"))))
+  bad <- status != "OK"
+  if (any(bad)) {
+    details <- sprintf("%s: %s [%s]", status[bad], paths[bad],
+                       chunks[match(names[bad], files)])
+    stop(paste(c("Output verification failed", details), collapse = "\n"), call. = FALSE)
+  }
+  invisible(bytes)
+}
+
+# Publish only completed files, so an older result cannot mask a failed export.
+publish <- function(tmp, name) {
+  dest <- file.path(out, name)
+  n <- file.size(tmp)
+  if (!is.finite(n) || n == 0) stop("Export failed for: ", dest, call. = FALSE)
+  if (dir.exists(dest) || !file.copy(tmp, dest, overwrite = TRUE))
+    stop("Cannot save: ", dest, ". Close any open copy and check permissions.", call. = FALSE)
+  if (check_outputs(name) != n) stop("Incomplete write: ", dest, call. = FALSE)
+  invisible(NULL)
+}
+read_step <- function(id) {
+  path <- file.path(src, paste0(id, ".rds"))
+  if (!file.exists(path)) stop("Missing input: ", path)
+  readRDS(path)
+}
+flow <- read_step("01_cohort")$flow
+desc <- read_step("02_descriptive_analysis")
+cox <- read_step("03_cox_model")
+val <- read_step("03_validation")
+ref <- read_step("04_reference")
+sim <- read_step("06A_simulation_main")
+boot <- read_step("06B_bootstrap_inference")
+rev7 <- read_step("07_reversal_analysis")
+nh <- read_step("08_nhanes_experiment")
+sa <- read_step("09_sensitivity")
+ext <- read_step("09B_plausibility")
+
+cfg <- sim$cfg
+mp <- sim$performance
+bp <- boot$performance
+ep <- nh$performance
+zp <- ext$performance
+zt <- ext$targets
+r <- ref$reference
+p <- val$performance
+gap <- unname(100*r["gap"])
+key <- c("scenario", "truth_pp", "method")
+stopifnot(identical(sim$cache_key, boot$main_key),
+          identical(sim$cache_key, rev7$main_key),
+          identical(r, nh$reference), identical(r, ext$reference),
+          identical(sa$tip_ref, ext$tip_ref),
+          identical(ref$validation$SEQN, val$validation$SEQN),
+          isTRUE(all.equal(ref$validation$risk_5y, val$validation$risk_5y)),
+          sum(flow$eligible[flow$split == "validation"]) == p$n,
+          p$deaths == sum(ref$validation$death_5y),
+          abs(gap - sa$refs$ref_pp[sa$refs$rule == "Main"]) < 1e-8,
+          all(mp$valid == cfg$reps), all(bp$valid == cfg$reps),
+          all(ep$runs == nh$cfg$B), all(zp$runs == ext$cfg$B),
+          !anyDuplicated(mp[key]), !anyDuplicated(bp[key]),
+          all(abs(mp$biasF - mp$biasM - mp$bias) < 1e-7),
+          all(abs(mp$mean_pp - mp$truth_pp - mp$bias) < 1e-7),
+          abs(sa$tip_ref$Rtip * nh$critical_R - 1) < 1e-7,
+          cfg$tau == 5, val$horizon == 60, cfg$level == .95,
+          isTRUE(all.equal(cfg$cap, .2)), isTRUE(all.equal(ref$screening$target, cfg$cap)),
+          nh$cfg$B == ext$cfg$B,
+          all(sort(unique(mp$truth_pp)) == c(0, 5)), gap > 0)
+# Retain missing entries only for quantities undefined by design.
+f <- function(x, k = 2) {
+  y <- formatC(round(x, k) + 0, format = "f", digits = k, decimal.mark = ".")
+  ifelse(is.na(x), "NA", sub("^-", "\u2212", y))
+}
+num <- function(x) formatC(as.integer(x), big.mark = ",", format = "d")
+pct <- function(x, k = 1) f(100*x, k)
+pair <- function(x, y, k = 2) paste0(f(x, k), " (", f(y, k), ")")
+ci <- function(l, h, k = 2) paste(f(l,k), "to", f(h,k))
+fmt <- sprintf
+join <- function(x) paste(x, collapse = "")
+pick <- function(x, by, ids) {
+  stopifnot(!anyDuplicated(x[[by]]), all(ids %in% x[[by]]))
+  x[match(ids, x[[by]]), , drop = FALSE]
+}
+meth <- paste("M1 uses observed deaths without censoring adjustment.",
+              "M2 and M3 estimate censoring survival by sex and by sex jointly with screening status, respectively.",
+              "M4 uses a Cox censoring model with sex, standardized score and their interaction.")
+oracle <- "M5 uses the true conditional censoring survival."
+unit <- "Gaps equal sensitivity in women minus sensitivity in men, in percentage points (pp)."
+runs <- fmt("Each scenario used %s samples of %s people.", num(cfg$reps), num(cfg$n))
+fixed <- fmt("Estimates use survey weights and %s censoring draws per setting in the same validation cohort.", num(nh$cfg$B))
+``` 
+
+```{r aoe-word, include=FALSE}
+# Native Word paragraphs and fixed-width tables via Pandoc's raw Open XML support.
+xml <- function(x) as.character(htmltools::htmlEscape(as.character(x)))
+para <- function(x, size = 10, bold = FALSE, align = "left",
+                 before = 0, after = 0, page = FALSE) {
+  txt <- gsub("\n", "</w:t><w:br/><w:t>", xml(x), fixed = TRUE)
+  paste0('<w:p><w:pPr>', if (page) '<w:pageBreakBefore/>',
+         '<w:spacing w:before="', before, '" w:after="', after,
+         '" w:line="240" w:lineRule="auto"/><w:jc w:val="', align,
+         '"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>',
+         if (bold) '<w:b/>', '<w:sz w:val="', 2*size,
+         '"/></w:rPr><w:t>', txt, '</w:t></w:r></w:p>')
+}
+tab <- function(id, title, head, body, widths, notes, left = 1, size = 10, pad = 52) {
+  mat <- rbind(head, unname(as.matrix(body)))
+  stopifnot(length(head) == ncol(body), ncol(mat) == length(widths),
+            !anyNA(mat), !any(grepl("NaN|Inf|NULL", mat)))
+  w <- round(8640 * widths/sum(widths))
+  border <- function(edge, thick)
+    fmt('<w:%s w:val="single" w:sz="%d" w:color="000000"/>', edge, thick)
+  row <- function(i) {
+    header <- i == 1L
+    line <- if (header) paste0(border("top",10), border("bottom",5)) else
+      if (i == nrow(mat)) border("bottom",10) else ""
+    cells <- vapply(seq_along(w), function(j) {
+      content <- para(mat[i,j], size, header, if (j %in% left) "left" else "right", pad, pad)
+      paste0('<w:tc><w:tcPr><w:tcW w:w="', w[j], '" w:type="dxa"/>',
+             if (nzchar(line)) paste0("<w:tcBorders>",line,"</w:tcBorders>"),
+             '<w:vAlign w:val="bottom"/></w:tcPr>',content,"</w:tc>")
+    }, "")
+    paste0("<w:tr><w:trPr><w:cantSplit/>", if (header) "<w:tblHeader/>",
+           "</w:trPr>", join(cells), "</w:tr>")
+  }
+  paste0(para(paste0("Table ",id,". ",title), 12, TRUE, after = 140,
+              page = !id %in% c("1","S1")),
+         '<w:tbl><w:tblPr><w:tblW w:w="8640" w:type="dxa"/><w:jc w:val="center"/>',
+         '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="52" w:type="dxa"/>',
+         '<w:right w:w="52" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>',
+         join(fmt('<w:gridCol w:w="%d"/>',w)), "</w:tblGrid>",
+         join(vapply(seq_len(nrow(mat)), row, "")), "</w:tbl>",
+         join(vapply(notes, para, "", size = 9.5, before = 90)))
+}
+word <- function(name, pages) {
+  if (figures_only) return(invisible(NULL))
+  path <- tempfile(fileext = ".md")
+  tmp <- tempfile(fileext = ".docx")
+  on.exit(unlink(c(path, tmp)))
+  writeLines(enc2utf8(paste("```{=openxml}",join(pages),"```",sep="\n")), path, useBytes=TRUE)
+  rmarkdown::pandoc_convert(path, from = "markdown+raw_attribute", to = "docx",
+                           output = tmp)
+  publish(tmp, paste0(name, ".docx"))
+}
+```
+
+## Tables and figures
+
+```{r aoe-main-tables, eval=!figures_only}
+design <- subset(sim$parameters, gap == 0)
+mechanism <- c(S0="No censoring", S1="Common hazard", S2="Sex-specific hazards",
+               S3a="Opposite slopes, moderate", S3b="Opposite slopes, strong",
+               S3c="Score effect in women", S3d="Score effect in men",
+               S3e="Opposite slopes, reversed", S4="Shared latent factor")
+T1 <- with(design, tab(1, "Censoring mechanisms in the five-year screening simulation",
+  c("ID","Censoring mechanism","Target (%)\nWomen","Target (%)\nMen","Slope\nWomen","Slope\nMen","Shared\neffect"),
+  cbind(scenario,mechanism[as.character(scenario)],pct(pF,0),pct(pM,0),f(gF,1),f(gM,1),f(uT,1)),
+  c(8,34,13,13,11,10,11),
+  c(fmt("%s The top %s%% of scores defined the screening list. Target five-year mortality was %s%%. Sensitivity in men was %s%%. The target gap was 0 or 5 pp.",runs,pct(cfg$cap,0),pct(cfg$mort,0),pct(cfg$male,0)),
+    "Targets refer to censoring before death or five years, whichever came first. S1 used a pooled target. Other nonzero targets were calibrated by sex. Slopes are log censoring hazard ratios per standard deviation of the score.",
+    fmt("The shared effect is the coefficient of a common standard normal variable in both log hazards. Both Weibull shape parameters were %s. Zero entries for S0 denote inactive terms.",f(cfg$shape,1)),unit),
+  left=1:2, size=9.5, pad=86))
+
+# Pair the same scenario and estimator across the two simulation targets.
+ix <- merge(mp, bp, by=key)
+ix0 <- subset(ix, truth_pp == 0, select=c(scenario,method,false_positive))
+ix5 <- merge(subset(ix, truth_pp == 5, select=-false_positive), ix0, by=c("scenario","method"))
+ix5 <- ix5[order(match(ix5$scenario,design$scenario),ix5$method),]
+stopifnot(nrow(ix)==nrow(bp), nrow(ix5)*2==nrow(ix))
+T2 <- with(ix5, tab(2, "Direction errors and interval performance under three censoring mechanisms",
+  c("ID","Method","Mean gap\n(pp)","Negative\n(%)","Induced\n(%)","Wrong CI\n(%)","Coverage\n(%)","FPR\n(%)"),
+  cbind(scenario,method,f(mean_pp),pct(reversal,2),pct(induced,2),f(wrong_dir),f(coverage),f(false_positive)),
+  c(8,12,14,13,13,14,14,12),
+  c(paste(unit,runs),paste(meth,oracle),
+    "The first five numeric columns use a true gap of +5 pp. Negative counts all negative estimates. Induced counts positive full-data estimates turning negative after censoring. Both percentages use all paired samples as the denominator.",
+    fmt("Each 95%% percentile confidence interval (CI) used %s bootstrap resamples. Wrong CI gives the percentage entirely below zero. Coverage gives the percentage containing +5 pp. The false-positive rate (FPR) gives the percentage excluding zero under a true gap of 0 pp.", num(boot$B)),
+    "S1 used a common hazard. S3b used strong opposing score effects. S4 included a shared latent factor."),
+  left=1:2,size=9.5,pad=46))
+
+ci0 <- pick(ref$ci,"metric",c("sensitivity_All","sensitivity_Female","sensitivity_Male","gap"))
+get_ep <- function(method) pick(ep[ep$method==method,],"scenario",nh$design$scenario)
+x1 <- get_ep("M1")
+x4 <- get_ep("M4")
+sc <- c(A="Independent, 10%",B="Independent, 20%",C="Women 30%, men 10%",
+        D="Women 10%, men 30%",E="Score effect in women",F="Score effect in men",
+        G="Opposing effects, 20%",H="Opposing effects, 40%")
+T3 <- tab(3, "Sensitivity gaps under imposed censoring in NHANES, 2007–2014",
+  c("ID","Censoring scenario","M1 gap\n(pp)","M4 gap\n(pp)","M1 negative\n(%)","M4 negative\n(%)"),
+  cbind(x1$scenario,sc[as.character(x1$scenario)],f(x1$mean_pp),f(x4$mean_pp),
+        f(x1$reversal_pct,1),f(x4$reversal_pct,1)),c(7,33,14,14,16,16),
+  c(fmt("The National Health and Nutrition Examination Survey (NHANES) cohort included %s participants and %s deaths. The top %s%% by weighted risk rank captured %s%% of deaths.",num(p$n),num(p$deaths),pct(ref$screening$target,0),pct(r["sensitivity_All"],2)),
+    fmt("Reference sensitivity was %s%% in women and %s%% in men. The difference was %s pp (design-based 95%% confidence interval %s).",pct(r["sensitivity_Female"],2),pct(r["sensitivity_Male"],2),f(gap),ci(100*ci0$lower[4],100*ci0$upper[4])),
+    paste(unit,fixed,"Negative gives the percentage of draws with a gap below zero. M1 uses observed deaths. M4 adds inverse censoring weights from a Cox model with sex, risk score and their interaction."),
+    "A and B had common hazards. C and D had different rates by sex and zero score slopes. E and F used a slope of 1 in the indicated group and 0 in the other, with 20% censoring in each. G and H used slopes of 1 in women and −1 in men. Rates are targets."),
+  left=1:2,pad=85)
+word("Main_tables",c(T1,T2,T3))
+```
+
+
+```{r aoe-cohort, eval=!figures_only}
+flow_cols <- c("total","adult","examined","linked","short","eligible")
+cycle <- paste0(flow$cycle,"–",substr(flow$cycle + 1,3,4))
+tot <- rowsum(as.matrix(flow[flow_cols]),flow$split)
+stopifnot(all(flow$linked == flow$valid), all(flow$valid-flow$short == flow$eligible))
+ft <- rbind(as.matrix(flow[flow_cols]),tot,colSums(tot))
+S1 <- tab("S1","Participant selection by NHANES cycle and cohort",
+  c("Cycle or cohort","Sample","Age ≥20","Examined","Eligible for\nlinkage","Short\nfollow-up","Included"),
+  cbind(c(cycle,"Development","Validation","Combined"),apply(ft,2,num)),
+  c(21,12,12,14,15,13,13),
+  c("NHANES denotes the National Health and Nutrition Examination Survey. Counts are unweighted. Development included 2001–2006 and temporal validation included 2007–2014.",
+    "Examined participants had positive examination weights. All adults eligible for linkage had valid mortality and follow-up data in the 2019 linked mortality files. Short follow-up counts participants alive at last contact before month 60, whom we excluded.",
+    "The primary analysis retained participants with missing predictors. Table S2 reports their frequency."),
+  size=10,pad=80)
+
+# One row per characteristic with distinct weighted and unweighted quantities.
+dd <- merge(desc$baseline,desc$mortality,by=c("split","sex","n"))
+dd <- merge(dd,desc$loss[c("split","sex","excluded","deaths_lost")],by=c("split","sex"))
+dd <- dd[order(dd$split,match(dd$sex,c("Female","Male","All"))),]
+miss <- function(id) {
+  y <- subset(desc$missing_summary,variable==id)
+  y <- pick(transform(y,id2=paste(split,sex)),"id2",paste(dd$split,dd$sex))
+  f(y$weighted_pct,2)
+}
+S2 <- with(dd,tab("S2","Baseline characteristics, mortality and missing predictors by cohort and sex",
+  c("Characteristic","Dev.\nWomen","Dev.\nMen","Dev.\nAll","Val.\nWomen","Val.\nMen","Val.\nAll"),
+  cbind(c("Participants, n","Age, years","BMI, kg/m²","SBP, mm Hg","Never smoked, %",
+          "Former smoker, %","Current smoker, %","Deaths, n","Five-year mortality, %",
+          "Missing BMI, %","Missing SBP, %","Missing smoking, %","Any missing, %",
+          "Incomplete records, n","Deaths in incomplete records, n"),
+        rbind(num(n),pair(age_mean,age_sd,1),pair(bmi_mean,bmi_sd,1),pair(sbp_mean,sbp_sd,1),
+              f(never_pct,1),f(former_pct,1),f(current_pct,1),num(deaths),f(weighted_pct),
+              miss("bmi"),miss("sbp"),miss("smoking"),miss("any_missing"),
+              num(excluded),num(deaths_lost))),
+  c(26,rep(12.33,6)),
+  c("Dev. denotes development (2001–2006) and Val. denotes validation (2007–2014). BMI denotes body mass index and SBP denotes systolic blood pressure.",
+    "Counts are unweighted. Continuous variables show survey-weighted means (standard deviations). Means and smoking percentages use available observations. Missing percentages use the full group as the denominator. Age was capped at 80 years."),
+  size=9,pad=55))
+
+terms3 <- c(age="Age, linear term",age_nl1="Age, spline term 1",age_nl2="Age, spline term 2",
+  sexFemale="Female vs male",bmi="BMI, linear term",bmi_nl1="BMI, spline term 1",
+  bmi_nl2="BMI, spline term 2",sbp="Systolic blood pressure, mm Hg",
+  smokingFormer="Former vs never smoker",smokingCurrent="Current vs never smoker",
+  bmi_mis="Missing BMI",sbp_mis="Missing systolic blood pressure",smoking_mis="Missing smoking status")
+knots3 <- function(id) paste(f(cox$prep$knots[[id]],2),collapse=", ")
+S3 <- with(val$parameters,tab("S3","Survey-weighted Cox model for five-year mortality and temporal validation",
+  c("Model term","Coefficient","Design-based SE"),
+  cbind(terms3[as.character(term)],f(beta,5),f(design_se,5)),c(54,20,26),
+  c(fmt("The model used %s participants from NHANES 2001–2006. SE denotes standard error. Restricted cubic spline knots were %s years for age and %s kg/m² for body mass index (BMI).",num(tot["development","eligible"]),knots3("age"),knots3("bmi")),
+    fmt("Development-set imputations were %s kg/m² for BMI, %s mm Hg for systolic blood pressure and %s for smoking. Indicators identify imputed values.",f(cox$prep$bmi),f(cox$prep$sbp,1),tolower(cox$prep$smoking)),
+    fmt("In 2007–2014, weighted observed and predicted mortality were %s%% and %s%%. The cumulative/dynamic area under the curve was %s and the Brier score was %s. The complementary log-log calibration slope was %s (95%% confidence interval %s).",pct(p$observed,3),pct(p$predicted,3),f(p$auc_5y,3),f(p$brier_5y,4),f(p$slope,3),ci(p$lower,p$upper,3)),
+    fmt("A shared risk threshold of %s%% selected %s of %s participants (%s%% of the weighted population). Weighted sensitivity was %s%% in women (95%% confidence interval %s%%) and %s%% in men (%s%%).",pct(ref$screening$cutoff,3),num(ref$screening$selected),num(p$n),pct(ref$screening$achieved,2),pct(r["sensitivity_Female"],2),ci(100*ci0$lower[2],100*ci0$upper[2]),pct(r["sensitivity_Male"],2),ci(100*ci0$lower[3],100*ci0$upper[3]))),
+  pad=60))
+```
+
+```{r aoe-simulation, eval=!figures_only}
+# Identical estimators without censoring share a single row.
+sim_tab <- function(id,target) {
+  x <- subset(mp,truth_pp==target & (scenario!="S0" | method=="M1"))
+  x <- x[order(match(x$scenario,design$scenario),x$method),]
+  body <- with(x,cbind(scenario,ifelse(scenario=="S0","All",method),
+                       f(mean_pp),pair(bias,mcse),pair(rmse,rmse_mcse),f(emp_sd)))
+  hd <- c("ID","Method","Mean","Bias (MCSE)","RMSE (MCSE)","SD")
+  w <- c(9,12,11,21,22,11)
+  if (target == 0) {
+    body[,3] <- f(x$paired_change)
+    hd[3] <- "Change"
+  } else {
+    body <- cbind(body,pct(x$reversal,2),pct(x$induced,2))
+    hd <- c(hd,"Neg. %","Ind. %")
+    w <- c(w,12,12)
+  }
+  tab(id,fmt("Simulation performance for a true sensitivity gap of %s pp",f(target,0)),
+      hd,body,w,c(paste(unit,runs),
+      "MCSE denotes Monte Carlo standard error, RMSE root mean squared error and SD empirical standard deviation. All use pp. See Table 1 for scenarios. Estimators coincide in S0.",
+      if (target > 0) "Neg. counts negative estimates. Ind. counts positive full-data estimates turning negative. Both use all samples." else "Change gives the average difference from the paired full-data estimate.",
+      paste(meth,oracle)),left=1:2,size=9,pad=8)
+}
+S4 <- sim_tab("S4",0)
+S5 <- sim_tab("S5",5)
+S6 <- with(bp,tab("S6","Bootstrap interval coverage, width and directional errors by true gap",
+  c("ID","Truth\n(pp)","Method","Coverage, %\n(MCSE)","Width\n(pp)","FPR, %\n(MCSE)","Wrong CI, %\n(MCSE)"),
+  cbind(scenario,f(truth_pp,0),method,pair(coverage,cov_mcse),f(mean_width),
+        ifelse(truth_pp==0,pair(false_positive,fp_mcse),"NA"),
+        ifelse(truth_pp>0,pair(wrong_dir,wrong_mcse),"NA")),
+  c(9,10,13,19,11,18,20),
+  c(paste(unit,runs),fmt("Each 95%% percentile confidence interval (CI) used %s resamples. Width is the mean upper minus lower limit. Monte Carlo standard errors (MCSEs) of rates are in percentage points.",num(boot$B)),
+    "The false-positive rate (FPR) counts intervals excluding zero when the truth is zero. Wrong CI counts intervals entirely below zero for the positive target. NA means inapplicable. Table 1 defines scenarios.",paste(meth,oracle)),
+  left=c(1,3),size=9.5,pad=20))
+
+sx <- subset(mp,truth_pp==5 & grepl("^S3",scenario) & method!="M5")
+S7 <- with(sx,tab("S7","Sex-specific bias and cancellation in the estimated sensitivity gap",
+  c("Scenario","Method","Women (pp)","Men (pp)","Gap (pp)","Change from\nfull data (pp)"),
+  cbind(scenario,method,f(biasF,3),f(biasM,3),f(bias,3),f(paired_change,3)),
+  c(15,13,18,15,16,23),
+  c(fmt("True sensitivities were %s%% in women and %s%% in men. Bias equals the average estimate minus its target. Gap bias equals bias in women minus bias in men, computed before rounding.",pct(cfg$male+.05,0),pct(cfg$male,0)),
+    paste(unit,"Change from full data compares each gap estimate with its paired estimate before censoring. Table 1 defines the score effects.",runs),meth),
+  left=1:2,pad=44))
+sx8 <- subset(sa$simulation$performance,method %in% c("M1","M4","M5"))
+S8 <- with(sx8,tab("S8","Sensitivity to sample size, true gap and shared dependence",
+  c("Setting","N","True gap\n(pp)","Method","Mean\n(pp)","Bias\n(pp)","RMSE\n(pp)","Reversal\n(%)"),
+  cbind(ifelse(grepl("^U",id),paste("U",f(uT)),ifelse(grepl("^D",id),"Gap","Size")),
+        num(n),f(target_pp,0),method,f(mean_pp),f(bias_pp),f(rmse_pp),f(rev_pct)),
+  c(14,11,13,13,11,11,12,15),
+  c(paste(unit,"Size and gap settings use S3b. The size setting with 5,000 participants also supplies the +5 pp gap comparison. U is the common coefficient of the latent factor in the two log hazards under S4."),
+    fmt("Each setting used %s samples. RMSE denotes root mean squared error. Reversal means a sign opposite to the target. NA applies when the true gap is zero.",num(unique(B))),
+    "M1 uses observed deaths. M4 weights by censoring survival modeled with sex, score and their interaction. M5 also accounts for the latent factor using the true censoring survival."),
+  left=c(1,4),size=9.5,pad=22))
+```
+
+```{r aoe-sensitivity, eval=!figures_only}
+rules <- c(Main="Primary",Cap10="Capacity 10%",Cap30="Capacity 30%",
+           NoSex="Sex excluded",Complete="Complete cases",Strict="Before month 60",
+           Inclusive="Through month 61")
+sg <- subset(sa$nhanes$performance,id=="G")
+byrule <- function(method) pick(sg[sg$method==method,],"rule",sa$refs$rule)
+g1 <- byrule("M1")
+g4 <- byrule("M4")
+S9 <- with(sa$refs,tab("S9","Screening rules, reference gaps and tipping points in NHANES",
+  c("Rule","N","Deaths","Reference\n(pp)","Tipping\nratio","M1 gap\n(pp)","M4 gap\n(pp)"),
+  cbind(rules[rule],num(n),num(deaths),f(ref_pp,3),f(Rtip,3),f(g1$mean_pp,3),f(g4$mean_pp,3)),
+  c(25,11,11,15,12,13,13),
+  c(paste(unit,fixed),"Counts are unweighted. The primary rule uses the top 20% of weighted risk and includes deaths through month 60. Two alternatives change capacity. Two refit the risk model without sex or in complete cases. The last two change the death definition while retaining the original list.",
+    "The tipping ratio is the female-to-male ratio of selection odds among deaths for the reference data. If the reference gap were subject to incomplete ascertainment, a relative ascertainment ratio of this size would reduce the adjusted gap to zero.",
+    "M1 and M4 show mean gaps after imposing scenario G, with 20% censoring per sex and score slopes of 1 in women and −1 in men. M1 uses observed deaths. M4 adds censoring weights based on sex, the original risk score and their interaction."),
+  size=9.5,pad=88))
+sa10 <- subset(sa$nhanes$performance,rule=="Main")
+S10 <- with(sa10,tab("S10","Censoring severity, weight truncation and model specification in NHANES",
+  c("Setting","Method","Gap\n(pp)","Bias\n(pp)","RMSE\n(pp)","Negative\n(%)","ESS\nWomen","ESS\nMen"),
+  cbind(id,method,f(mean_pp),f(bias_pp),f(rmse_pp),f(rev_pct,1),f(essF,0),f(essM,0)),
+  c(12,14,11,11,12,15,13,12),
+  c(paste(unit,fixed),
+    "G10, G and H use slopes of 1 in women and −1 in men, with 10%, 20% and 40% censoring per sex. NL adds a nonlinear effect above one standard deviation in women. Hinge includes this effect in the censoring model.",
+    "M1 uses observed deaths. M4 models censoring using sex, score and their interaction. P99 and P95 cap M4 censoring weights at the indicated percentiles among observed deaths before survey weighting. NoInt omits the interaction.",
+    "RMSE denotes root mean squared error. Negative gives the proportion below zero. ESS is the mean effective sample size among weighted observed deaths, rounded to the nearest person."),
+  left=1:2,size=9.5,pad=55))
+zmethod <- function(m) pick(zp[zp$method==m,],"id",zt$id)
+za <- zmethod("M1")
+zb <- zmethod("M3")
+zc <- zmethod("M4")
+wa <- subset(zp,method=="MA")
+S11 <- with(zt,tab("S11","Sensitivity gaps under score-dependent and age-based censoring",
+  c("Setting","Slope\nWomen","Slope\nMen","Ratio R","M1 gap\n(pp)","M3 gap\n(pp)","M4 gap\n(pp)","M1 negative\n(%)"),
+  cbind(id,f(gF),f(gM),f(R,3),f(za$mean_pp,3),f(zb$mean_pp,3),f(zc$mean_pp,3),f(za$rev_pct,1)),
+  c(13,12,10,12,12,12,12,17),
+  c(paste(unit,fixed),
+    "Slopes give log censoring hazard ratios per standard deviation of the linear predictor. B uses a common hazard. Z uses separate intercepts. B and W target 20% overall censoring. Other settings target 20% per sex.",
+    fmt("R compares the selected-to-unselected death ascertainment ratio in women with the same ratio in men. The forward reversal threshold is %s. Negative gives the fraction of draws below zero.",f(nh$critical_R,4)),
+    fmt("W replaces score slopes (NA) with age and sex effects from Mein et al. (2012, doi:10.1186/1471-2288-12-164). Hazard ratios were %s per year from ages %s to %s, flat outside this range, and %s for women vs men. The model using these predictors gave a mean gap of %s pp.",f(ext$external$age_hr),ext$external$age_range[1],ext$external$age_range[2],f(ext$external$female_hr),f(wa$mean_pp,3)),
+    "M1 uses observed deaths. M3 estimates censoring survival by sex and screening status. M4 uses sex, score and their interaction."),
+  size=9.5,pad=69))
+word("Supplementary_tables",c(S1,S2,S3,S4,S5,S6,S7,S8,S9,S10,S11))
+```
+
+
+```{r aoe-graphics}
+# Use a file device independent of the RStudio plot pane.
+dpi <- 1000L
+# Some RGB JPEG devices omit physical resolution. Add EXIF resolution
+# without changing or recompressing pixels. Offsets follow TIFF IFD0.
+set_dpi <- function(path, dpi) {
+  x <- readBin(path, "raw", file.size(path))
+  if (!identical(x[3:4],as.raw(c(255,238)))) return(invisible(NULL))
+  short <- function(v) writeBin(as.integer(v),raw(),size=2,endian="big")
+  long <- function(v) writeBin(as.integer(v),raw(),size=4,endian="big")
+  rational <- c(long(dpi),long(1))
+  exif <- c(charToRaw("Exif"),short(0),charToRaw("MM"),short(42),long(8),short(3),
+            short(c(282,5)),long(c(1,50)),short(c(283,5)),long(c(1,58)),
+            short(c(296,3)),long(1),short(c(2,0)),long(0),rational,rational)
+  writeBin(c(x[1:2],as.raw(c(255,225)),short(length(exif)+2),exif,x[-(1:2)]),path)
+}
+ink <- "#182B3A"
+muted <- "#465868"
+gridcol <- "#DDE4E8"
+blue <- "#005D93"
+rust <- "#AE4118"
+green <- "#006D59"
+palette3 <- c(M1=rust,M3=green,M4=blue)
+marks <- c(M1=16,M3=17,M4=15)
+engines <- unique(c(if (requireNamespace("ragg", quietly=TRUE)) "ragg",
+                    if (capabilities("aqua")) "quartz",
+                    if (capabilities("cairo")) "cairo", "default"))
+render_jpeg <- function(tmp, height, draw, engine) {
+  previous <- dev.list()
+  args <- list(filename=tmp, units="px", width=round(7.5*dpi), height=round(height*dpi),
+               res=dpi, quality=100L, pointsize=10)
+  if (engine == "ragg") {
+    do.call(ragg::agg_jpeg, args)
+  } else {
+    if (engine != "default") args$type <- engine
+    do.call(grDevices::jpeg, args)
+  }
+  device <- dev.cur()
+  if (device == 1L || device %in% previous) stop("JPEG device did not open")
+  on.exit(if (device %in% dev.list()) dev.off(device))
+  par(mfrow=c(1,2),family="sans",fg=ink,col=ink,col.axis=muted,col.lab=ink,
+      mar=c(3.9,4.2,2.55,1.1),mgp=c(2.3,.55,0),tcl=-.22,
+      las=1,cex.axis=.91,cex.lab=1,xaxs="i",yaxs="i",lend=1)
+  draw()
+  dev.off(device)
+  if (!file.exists(tmp) || file.size(tmp) < 4L) stop("No JPEG was written")
+  con <- file(tmp, "rb")
+  on.exit(close(con), add=TRUE)
+  start <- readBin(con, "raw", 2L)
+  seek(con, -2, origin="end")
+  end <- readBin(con, "raw", 2L)
+  if (!identical(c(start,end), as.raw(c(255,216,255,217))))
+    stop("Invalid or incomplete JPEG")
+}
+fig <- function(id, height, draw) {
+  name <- paste0("Figure_", id, ".jpeg")
+  errors <- character()
+  for (engine in engines) {
+    tmp <- tempfile(fileext=".jpeg")
+    err <- tryCatch({render_jpeg(tmp, height, draw, engine); NULL},
+                    error=conditionMessage)
+    if (is.null(err)) {
+      on.exit(unlink(tmp))
+      if (engine == "ragg") set_dpi(tmp, dpi)
+      publish(tmp, name)
+      cat(sprintf("%s saved with %s\n", name, engine))
+      return(invisible(NULL))
+    }
+    unlink(tmp)
+    errors <- c(errors, paste(engine, err, sep=": "))
+  }
+  stop(paste(c(file.path(out,name), errors, 'Try install.packages("ragg") if absent.'),
+             collapse="\n"), call.=FALSE)
+}
+panel <- function(tag, label) {
+  mtext(paste(tag," ",label),3,adj=0,line=.92,cex=1.08,font=2,col=ink)
+}
+frame2 <- function(xl,yl,x,y,xt,yt,tag,label,xtlab=xt,ytlab=yt) {
+  plot.new()
+  plot.window(xl,yl)
+  abline(h=yt,col=gridcol,lwd=.85)
+  axis(1,at=xt,labels=xtlab,col=muted)
+  axis(2,at=yt,labels=ytlab,col=muted)
+  mtext(x,1,line=2.25)
+  mtext(y,2,line=2.85,las=0)
+  panel(tag,label)
+}
+keyplot <- function(where,labels,cols,symbols,lines=0,...) {
+  legend(where,legend=labels,col=cols,pch=symbols,lty=lines,
+         lwd=1.8,pt.cex=1.05,cex=.87,bty="n",y.intersp=1.24,...)
+}
+band <- function(x,y,se,col) {
+  polygon(c(x,rev(x)),c(y-1.96*se,rev(y+1.96*se)),border=NA,
+          col=adjustcolor(col,alpha.f=.16))
+}
+# Mechanism illustrated with population probabilities, not random draws.
+core <- subset(sim$parameters,scenario=="S3b" & gap>0)
+full <- c(cfg$male+core$gap,cfg$male)
+selected <- c(core$r1F,core$r1M)
+other <- c(core$r0F,core$r0M)
+observed <- full*selected/(full*selected+(1-full)*other)
+stopifnot(nrow(core)==1,abs(observed[1]-observed[2]-core$naive)<1e-7)
+dots <- function(tag,title,xlabel,first,last,keys) {
+  y <- c(2,1)
+  first <- first*100
+  last <- last*100
+  ticks <- pretty(range(first,last),n=5)
+  ticks <- ticks[ticks<=100 & ticks>=0]
+  limits <- extendrange(c(ticks,first,last),f=.06)
+  plot.new()
+  plot.window(limits,c(.18,2.54))
+  abline(v=ticks,col=gridcol,lwd=.75)
+  axis(1,at=ticks,col=muted)
+  axis(2,at=y,labels=c("Women","Men"),tick=FALSE,las=1)
+  segments(first,y,last,y,col="#879BA8",lwd=2.1)
+  points(first,y,pch=21,bg="white",col=blue,lwd=2,cex=1.55)
+  points(last,y,pch=17,col=rust,cex=1.48)
+  text(first,y+.23,f(first,1),col=blue,font=2)
+  text(last,y-.23,f(last,1),col=rust,font=2)
+  mtext(xlabel,1,line=2.2)
+  panel(tag,title)
+  keyplot("bottom",keys,c(blue,rust),c(1,17),horiz=TRUE)
+}
+fig("1",3.25,function() {
+  par(mar=c(3.6,4.6,2.4,1.25))
+  dots("A","Death ascertainment","Deaths observed (%)",other,selected,
+       c("Unselected","Selected"))
+  dots("B","Screening sensitivity","Deaths selected (%)",full,observed,
+       c("Full data","Observed deaths"))
+})
+
+slope <- rev7$symmetric
+crit <- rev7$symmetric_threshold
+baxis <- seq(0,1,by=.25)
+bx <- c(-.015,1.015)
+fig("2",3.85,function() {
+  with(slope,{
+    frame2(bx,c(-5,6),"Opposing slope magnitude (b)","Sensitivity gap (pp)",
+           baxis,seq(-4,6,2),"A","Population and simulation")
+    abline(h=0,col=muted,lwd=1.1)
+    abline(v=crit,col=muted,lty=2,lwd=1.25)
+    band(gF,mean_pp,bias_mcse,blue)
+    lines(gF,pop_pp,col=ink,lwd=2)
+    points(gF,mean_pp,col=blue,bg="white",pch=21,lwd=1.1,cex=.72)
+    points(crit,0,col=rust,pch=18,cex=1.35)
+    text(crit+.025,5,paste("b =",f(crit,3)),pos=4,offset=0,cex=.9,font=2)
+    keyplot("bottomleft",c("Population","Simulation mean"),c(ink,blue),
+            c(NA,1),c(1,0))
+    frame2(bx,c(0,82),"Opposing slope magnitude (b)","Simulated samples (%)",
+           baxis,seq(0,80,20),"B","Direction errors")
+    abline(v=crit,col=muted,lty=2,lwd=1.25)
+    band(gF,100*reversal,100*rev_mcse,rust)
+    band(gF,100*induced,100*induced_mcse,blue)
+    lines(gF,100*reversal,col=rust,lwd=2.25)
+    lines(gF,100*induced,col=blue,lty=4,lwd=2.25)
+    keyplot("topleft",c("All negative","Positive to negative"),c(rust,blue),
+            c(NA,NA),c(1,4))
+  })
+})
+
+fg <- subset(ep,scenario %in% c("E","F","G") & method %in% names(marks))
+fy <- c(E=3,F=2,G=1)[fg$scenario]+c(M1=.22,M3=0,M4=-.22)[fg$method]
+opp <- subset(zt, id!="B" & gF>=0 & abs(gF+gM)<1e-9)
+opp <- opp[order(opp$gF),]
+bc <- ext$boundary$b[ext$boundary$source=="NHANES"]
+stopifnot(length(bc)==1, nrow(opp)==nrow(ext$bridge),all(abs(opp$gF-ext$bridge$b)<1e-8))
+fig("3",4.12,function() {
+  par(mar=c(4.0,5.0,2.6,.75))
+  limits <- extendrange(c(fg$lo_pp,fg$hi_pp),f=.065)
+  frame2(limits,c(.38,3.62),"Sensitivity gap (pp)","",pretty(limits,5),1:3,
+         "A","Imposed censoring",ytlab=c("Opposing","Men only","Women only"))
+  abline(v=0,col=muted,lwd=1.05)
+  abline(v=gap,col=ink,lwd=1.45,lty=2)
+  segments(fg$lo_pp,fy,fg$hi_pp,fy,col=palette3[fg$method],lwd=2)
+  points(fg$mean_pp,fy,pch=marks[fg$method],col=palette3[fg$method],cex=1.07)
+  text(gap+.75,.51,"Reference",adj=0,cex=.85)
+  par(mar=c(4.0,4.1,2.6,1.2))
+  frame2(bx,c(-3,104),"Opposing slope magnitude (b)","Negative gaps (% of draws)",
+         baxis,seq(0,100,20),"B","Direction reversal")
+  abline(v=bc,col=muted,lty=2,lwd=1.2)
+  text(bc-.035,70,paste("b =",f(bc,3)),srt=90,cex=.88)
+  for (i in names(marks)) {
+    yy <- pick(zp[zp$method==i,],"id",opp$id)$rev_pct
+    lines(opp$gF,yy,lwd=1.8,lty=c(M1=1,M3=4,M4=3)[i],col=palette3[i])
+    points(opp$gF,yy,pch=c(M1=16,M3=2,M4=15)[i],lwd=1.25,
+           cex=c(M1=1.03,M3=1.5,M4=.78)[i],col=palette3[i])
+  }
+  keyplot("right",c("M1  Observed","M3  Stratified","M4  Conditional"),
+          palette3,c(16,2,15),c(1,4,3))
+})
+```
+
+```{r aoe-supp-graphics}
+cal <- val$calibration
+fig("S1",3.82,function() {
+  for (zoom in c(FALSE,TRUE)) {
+    a <- if(zoom) cal[cal$predicted<=.05,] else cal
+    ticks <- pretty(c(0,100*max(a$predicted,a$observed)),n=5)
+    frame2(c(0,max(ticks)),c(0,max(ticks)),"Mean predicted risk (%)","Observed mortality (%)",
+           ticks,ticks,if(zoom) "B" else "A",if(zoom) "Predicted risk up to 5%" else "All risk groups")
+    abline(0,1,col=muted,lty=2,lwd=1.5)
+    points(100*a$predicted,100*a$observed,pch=21,bg=blue,col="white",cex=1.25)
+  }
+})
+
+# Directly index the slope grid so row order cannot rotate the heat maps.
+map <- function(dat,vals,tag,label,limits,ticks,cols,boundary) {
+  xx <- sort(unique(dat$gM))
+  yy <- sort(unique(dat$gF))
+  mat <- matrix(NA_real_,length(xx),length(yy))
+  mat[cbind(match(dat$gM,xx),match(dat$gF,yy))] <- vals
+  stopifnot(!anyNA(mat),all(range(mat)>=limits[1]),all(range(mat)<=limits[2]))
+  pal <- colorRampPalette(cols,space="Lab")(200)
+  image(xx,yy,mat,xlim=range(xx),ylim=range(yy),zlim=limits,col=pal,
+        axes=FALSE,xlab="",ylab="",useRaster=TRUE)
+  axis(1,at=seq(-1,1,.5))
+  axis(2,at=seq(-1,1,.5))
+  mtext("Score slope in men",1,line=2.15)
+  mtext("Score slope in women",2,line=2.7,las=0)
+  panel(tag,label)
+  lines(boundary$gM,boundary$gF,col="white",lwd=3.7)
+  lines(boundary$gM,boundary$gF,col=ink,lwd=1.5)
+  box(col=muted,lwd=.7)
+  # Position the color key relative to the bottom margin, in text lines.
+  line <- par("csi")*par("mex")*diff(par("usr")[3:4])/par("pin")[2]
+  cuts <- seq(-1,1,length.out=length(pal)+1)
+  rect(head(cuts,-1),-1-4.8*line,tail(cuts,-1),-1-4.0*line,
+       border=NA,col=pal,xpd=NA)
+  mtext(ticks,1,line=5.1,at=-1+2*(ticks-limits[1])/diff(limits),cex=.87)
+}
+fig("S2",4.52,function() {
+  par(mar=c(6.9,4,2.5,1.2))
+  map(rev7$null,rev7$null$mean_pp,"A","Mean gap (pp) under the null",
+      c(-10,10),seq(-10,10,5),c("#9B351C","#FDFBF6","#045F91"),
+      data.frame(gM=c(-1,1),gF=c(-1,1)))
+  map(rev7$positive,100*rev7$positive$reversal,"B","Reversal (%) at +5 pp",
+      c(0,80),seq(0,80,20),c("#F6F8ED","#7BC0B2","#306F94","#252044"),
+      rev7$boundary)
+})
+
+tip <- sa$tip_ref
+fig("S3",3.86,function() {
+  frame2(bx,c(-9,3),"Opposing slope magnitude (b)","Sensitivity gap (pp)",
+         baxis,seq(-8,2,2),"A","Forward censoring experiment")
+  abline(h=0,col=muted)
+  abline(v=bc,col=muted,lty=2,lwd=1.25)
+  lines(ext$curve$gF,ext$curve$theory_pp,col=blue,lwd=2.2)
+  points(ext$bridge$b,ext$bridge$nh_mean,pch=16,col=rust,cex=1.15)
+  text(bc+.06,1.98,paste("b =",f(bc,3)),adj=0,font=2,cex=.9)
+  keyplot("bottomleft",c("Expected totals","Mean of draws"),c(blue,rust),c(NA,16),c(1,0))
+  xx <- seq(min(sa$tip_grid$R),max(sa$tip_grid$R),length.out=301)
+  frame2(range(xx),c(-.75,.85),"Relative ascertainment ratio (R)",
+         "Adjusted log odds ratio",seq(.5,2,.25),(-3:4)/5,"B","Adjustment for assumed bias")
+  abline(h=0,col=muted)
+  abline(v=tip$Rtip,col=muted,lty=2,lwd=1.25)
+  lines(xx,log(tip$Rtip/xx),col=blue,lwd=2.1)
+  points(tip$Rtip,0,pch=18,col=rust,cex=1.5)
+  text(tip$Rtip+.06,.65,paste("R =",f(tip$Rtip,3)),adj=0,font=2,cex=.9)
+})
+```
+
+
+```{r aoe-captions, eval=!figures_only}
+legend_text <- function(id,title,description) {
+  paste0(para(paste0("Figure ",id,". ",title),11.5,TRUE,before=200,after=75),
+         para(description,11))
+}
+main_captions <- c(
+  para("Figure captions",14,TRUE,after=80),
+  legend_text(1,"How selective observation of deaths changes screening sensitivity",
+    paste("In simulation scenario S3b, 20% of each sex experienced censoring before death or five years. The score had opposing effects on censoring in women and men.",
+          "A, Circles and triangles show the probabilities of observing a five-year death among people outside and inside the screening list, respectively.",
+          "B, Circles show sensitivity among all deaths and triangles show sensitivity among observed deaths. Lines connect values within each sex. Values are population quantities calculated from the simulation model.")),
+  legend_text(2,"The boundary for reversal of a five-point sensitivity gap",
+    paste(fmt("Women had a five-percentage-point (pp) sensitivity advantage. The log censoring hazard slopes per score standard deviation were +b in women and −b in men, with 20%% censoring in both groups. The vertical lines mark the population reversal boundary (b = %s).",f(crit,3)),
+          "A, The line shows the population gap among observed deaths. Circles show simulation means and the diamond marks zero at the boundary.",
+          fmt("B, The solid curve counts all negative estimates. The broken curve counts paired estimates changing from positive to negative after censoring. Both use all %s samples per point. Bands in both panels extend 1.96 Monte Carlo standard errors above and below the estimates.",num(cfg$reps)))),
+  legend_text(3,"Sensitivity gaps after imposing censoring in the NHANES validation cohort",
+    paste(fmt("The National Health and Nutrition Examination Survey (NHANES) cohort and screening list stayed fixed across %s paired censoring draws per setting. Both sexes had a 20%% censoring target.",num(nh$cfg$B)),
+          fmt("A, Points show mean gaps in percentage points (pp), women minus men. Bars span the 2.5th to 97.5th percentiles across draws and reflect imposed censoring variability. The dashed line marks the reference gap (%s pp). Score slopes were 1 in women only, 1 in men only, or 1 in women and −1 in men.",f(gap,2)),
+          fmt("B, Points show the percentage of negative gaps with slopes +b in women and −b in men. Lines connect tested settings. The dashed vertical line marks the expected zero-gap boundary (b = %s).",f(bc,3)),
+          "Circles use survey weights alone (M1). Triangles add censoring weights stratified by sex and selection (M3). Squares use a Cox censoring model with sex, risk score and their interaction (M4).")))
+supp_captions <- c(
+  para("Supplementary figure captions",14,TRUE,page=TRUE,after=80),
+  legend_text("S1","Calibration of five-year mortality risk in NHANES, 2007–2014",
+    paste(fmt("Points compare mean predicted risk with observed mortality in %s survey-weighted risk groups in the National Health and Nutrition Examination Survey (NHANES) validation cohort.",nrow(cal)),
+          "The dashed diagonal denotes perfect calibration. A, All risk groups. B, Groups with mean predicted risk up to 5%, on an expanded scale.")),
+  legend_text("S2","Estimated gaps and reversal frequency across sex-specific censoring slopes",
+    paste(fmt("Each cell summarizes %s simulations using observed deaths, with screening capacity and sex-specific censoring rates set at 20%%. Slopes represent log censoring hazard ratios per score standard deviation.",num(cfg$reps)),
+          "A, When true sensitivities are equal, colors show the mean estimated gap in percentage points (pp), women minus men. The diagonal marks equal slopes.",
+          "B, When the true gap is +5 pp, colors show the percentage of negative estimates. The curve marks the population zero-gap contour. Color scales differ between panels.")),
+  legend_text("S3","Forward and inverse sensitivity analyses for the NHANES reference gap",
+    paste(fmt("A, The curve uses ratios of expected weighted deaths under imposed censoring. Points show averages of ratios across %s draws. The sensitivity gap in percentage points (pp) equals sensitivity in women minus sensitivity in men. Slopes are +b in women and −b in men at 20%% censoring per sex.",num(ext$cfg$B)),
+          "B, Treating the reference data as observed, the adjusted log odds ratio compares selection among female and male deaths. R divides the selected-to-unselected death ascertainment ratio in women by the corresponding ratio in men.",
+          fmt("The diamond marks the tipping value of R (%s, design-based 95%% confidence interval %s). Dashed lines indicate the zero crossing on each panel’s own scale.",f(tip$Rtip,3),ci(tip$lower,tip$upper,3)))))
+word("Figure_captions",c(main_captions,supp_captions))
+```
+
+```{r aoe-inventory}
+cat("Output directory:", out, "\n")
+expected <- if (figures_only) files[endsWith(files,".jpeg")] else files
+bytes <- check_outputs(expected)
+knitr::kable(data.frame(File = expected, KB = round(bytes/1024, 1)), align = c("l","r"))
+```
+
+
+
+
