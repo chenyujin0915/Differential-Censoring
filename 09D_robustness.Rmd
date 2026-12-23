@@ -1,0 +1,286 @@
+---
+title: "9D. Design uncertainty and robustness"
+output:
+  html_document:
+    theme: null
+    mathjax: null
+---
+
+Run beside derived/ after 9C. The mortality model and standardized score remain frozen. Only two mechanisms enter the design bootstrap. Their original paired draws provide the point estimates.
+
+## Design and reference checks
+
+```{r dc9d-input}
+knitr::opts_chunk$set(error=FALSE,cache=FALSE)
+library(survival)
+load9 <- function(id) readRDS(file.path("derived",paste0(id,".rds")))
+co <- load9("01_cohort")
+ref <- load9("04_reference")
+sim <- load9("06A_simulation_main")
+nh <- load9("08_nhanes_experiment")
+sa <- load9("09_sensitivity")
+ext <- load9("09B_plausibility")
+v <- ref$validation
+flow <- colSums(subset(co$flow,split=="validation",select=c(valid,short,eligible)))
+stopifnot(identical(nh$reference,ref$reference),identical(ext$reference,ref$reference),
+          flow["short"]==sum(co$short_followup$split=="validation"),
+          flow["valid"]-flow["short"]==nrow(v),!anyNA(v$death_5y))
+frame <- subset(co$design,split=="validation")
+unit <- function(x) paste(x$SDMVSTRA,x$SDMVPSU,sep="_")
+u <- unique(frame[c("SDMVSTRA","SDMVPSU")])
+u <- u[order(u$SDMVSTRA,u$SDMVPSU),]
+index <- match(unit(v),unit(u))
+strata <- split(seq_len(nrow(u)),u$SDMVSTRA)
+stopifnot(!anyNA(index),all(lengths(strata)>=2L),setequal(unit(v),unit(u)))
+outer_B <- 800L
+inner_K <- 48L
+stopifnot(outer_B<=ref$settings$B)
+set.seed(ref$settings$seed,kind="Mersenne-Twister")
+mult <- matrix(0,nrow(u),ref$settings$B)
+for(j in strata) {
+  m <- length(j)
+  mult[j,] <- rmultinom(ncol(mult),m-1L,rep(1,m))*m/(m-1)
+}
+set.seed(nh$cfg$seed+31L,kind="L'Ecuyer-CMRG")
+seeds <- vector("list",outer_B)
+seeds[[1]] <- .Random.seed
+for(b in 2:outer_B) seeds[[b]] <- parallel::nextRNGStream(seeds[[b-1]])
+ord <- order(-v$risk_5y,v$SEQN)
+f <- v$sex=="Female"
+D <- v$death_5y==1
+w <- v$weight/mean(v$weight)
+S <- (v$lp-nh$cfg$score_center)/nh$cfg$score_sd
+X <- cbind(sex=as.numeric(f),score=S,interaction=S*f)
+tau <- ref$horizon
+shape <- nh$cfg$shape
+G <- subset(nh$design,scenario=="G")
+base <- 100*unname(ref$reference["gap"])
+stopifnot(G$pF==G$pM,G$gF== -G$gM,
+          subset(nh$design,scenario=="B")$pF==G$pF)
+select_top <- function(weight,capacity) {
+  last <- which(cumsum(weight)>sum(weight)*capacity)[1]
+  seq_along(weight)<=last
+}
+gap_fun <- function(wt,hit,sex) {
+  100*(weighted.mean(hit[sex],wt[sex])-weighted.mean(hit[!sex],wt[!sex]))
+}
+censor_rate <- function(lp,sex,t,wt,pooled=FALSE,target=G$pF) {
+  h <- exp(lp)*(t/tau)^shape
+  groups <- if(pooled) list(seq_along(t)) else list(which(sex),which(!sex))
+  a <- numeric(length(t))
+  for(j in groups) {
+    fun <- function(b) weighted.mean(-expm1(-exp(b)*h[j]),wt[j])-target
+    a[j] <- uniroot(fun,c(-20,8),tol=1e-11)$root
+    stopifnot(abs(fun(a[j[1]]))<1e-8)
+  }
+  exp(lp+a)
+}
+bind <- function(x) {d <- do.call(rbind,x); rownames(d) <- NULL; d}
+print(flow)
+```
+
+## Rescaled stratified bootstrap
+
+Draw m minus one PSUs with replacement in each stratum of m PSUs. Use the original frame and multiplicities. Re-estimate the screening threshold and recalibrate censoring in each outer sample. Within a replicate, the same exponential draw drives both scenarios and both methods. The Cox fit uses replicate weights, Breslow ties and censoring survival immediately before death.
+
+```{r dc9d-bootstrap}
+rsum <- function(x) rev(cumsum(rev(x)))
+cox_w <- function(y, L, wt, x, i, eps) {
+  once <- function(eps) coxph.fit(x, cbind(y,L), strata = NULL, offset = NULL, init = NULL,
+                   control = coxph.control(iter.max=45L, eps = eps, toler.chol = min(1e-12,eps/10)),
+                   weights = wt, method = "breslow", rownames = NULL, resid = FALSE)
+  fit <- tryCatch(once(eps),warning=function(e) NULL)
+  if(is.null(fit)) fit <- once(1e-13)
+  stopifnot(all(is.finite(fit$coefficients)))
+  rr <- exp(fit$linear.predictors)
+  first <- match(y, y)
+  risk <- rsum(wt*rr)
+  H <- c(0, cumsum(wt*L/risk[first]))[first[i]]
+  exp(H*rr[i])
+}
+outer_draw <- function(b) {
+  assign(".Random.seed",seeds[[b]],envir=.GlobalEnv)
+  wb <- w*mult[index,b]
+  j <- ord[wb[ord]>0]
+  wt <- wb[j]
+  sex <- f[j]
+  dead <- D[j]
+  hit <- select_top(wt,ref$screening$target)
+  full <- gap_fun(wt[dead],hit[dead],sex[dead])
+  stopifnot(abs(full-100*ref$bootstrap[b,"gap"])<1e-8)
+  t <- v$time_cox[j]
+  rB <- censor_rate(rep(0,length(j)),sex,t,wt,TRUE)
+  rG <- censor_rate(ifelse(sex,G$gF,G$gM)*S[j],sex,t,wt)
+  one <- function(E,rate) {
+    C <- tau*(E/rate)^(1/shape)
+    y <- pmin(C,t)
+    p <- order(y)
+    L <- as.integer(C[p]<t[p])
+    ii <- which(dead[p]&L==0)
+    q <- p[ii]
+    ip <- cox_w(y[p],L,wt[p],X[j[p],],ii,1e-10)
+    stopifnot(all(is.finite(ip)),all(ip>=1-1e-9))
+    c(gap_fun(wt[q],hit[q],sex[q]),gap_fun(wt[q]*ip,hit[q],sex[q]))
+  }
+  A <- replicate(inner_K,{
+    E <- rexp(length(j))
+    c(one(E,rB),one(E,rG))
+  })
+  data.frame(b,scenario=rep(c("B","G"),each=2),method=rep(c("M1","M4"),2),
+             reference=full,est=rowMeans(A),noise=apply(A,1,var)/inner_K)
+}
+cores <- if(.Platform$OS.type=="windows") 1L else
+  getOption("dc.cores",max(1L,min(6L,parallel::detectCores()-1L),na.rm=TRUE))
+run <- function() {
+  old <- RNGkind()
+  on.exit(do.call(RNGkind,as.list(old)))
+  ans <- parallel::mclapply(seq_len(outer_B),function(b)
+    tryCatch(withCallingHandlers(outer_draw(b),warning=function(e) stop(conditionMessage(e))),
+             error=function(e) paste("Draw",b,conditionMessage(e))),
+    mc.cores=cores,mc.set.seed=FALSE)
+  failed <- !vapply(ans,is.data.frame,logical(1))
+  if(any(failed)) stop(ans[failed][[1]])
+  bind(ans)
+}
+boot <- run()
+stopifnot(nrow(boot)==4*outer_B,all(is.finite(boot$est)))
+
+```
+
+## Sampling and conditional variation
+
+For each outer draw, average over independent inner draws. Approximate design intervals use the t critical value with the reference design degrees of freedom. Subtract the estimated inner simulation variance from the variance across outer means for the mean gap. Add the original point estimate's simulation variance. For paired deviations, retain inner noise and report the spread of outer means as a diagnostic, separate from confidence intervals. Conditional percentiles describe a fixed cohort.
+
+```{r dc9d-precision}
+c9 <- load9("09C_misspecification")
+stopifnot(identical(c9$reference,ref$reference))
+crit <- qt(1-(1-ref$settings$level)/2,ref$settings$df)
+precision <- bind(lapply(split(boot,interaction(boot$scenario,boot$method)),function(x) {
+  a <- subset(nh$performance,scenario==x$scenario[1]&method==x$method[1])
+  nv <- mean(x$noise)
+  stopifnot(nrow(x)==outer_B,nrow(a)==1,var(x$est)>nv)
+  se <- sqrt(var(x$est)-nv+a$bias_mcse^2)
+  delta <- x$est-x$reference
+  data.frame(id=a$scenario,method=a$method,mean=a$mean_pp,lo=a$mean_pp-crit*se,
+             hi=a$mean_pp+crit*se,se,shift=a$bias_pp,outer_sd=sd(delta),
+             inner_rms=sqrt(nv),low_shift=unname(quantile(delta,.025)),
+             high_shift=unname(quantile(delta,.975)),mcse=a$bias_mcse)
+}))
+conditional <- bind(lapply(split(ext$raw,interaction(ext$raw$id,ext$raw$method,drop=TRUE)),
+  function(x) {
+    y <- x$gap*100
+    data.frame(id=x$id[1],method=x$method[1],mean=mean(y),low=unname(quantile(y,.025)),
+      high=unname(quantile(y,.975)),mcse=sd(y)/sqrt(length(y)),
+      negative=100*mean(y<0),neg_mc=100*sd(y<0)/sqrt(length(y)))
+  }))
+stopifnot(abs(sd(boot$reference[!duplicated(boot$b)])-sd(100*ref$bootstrap[seq_len(outer_B),"gap"]))<1e-7)
+knitr::kable(precision,digits=3)
+knitr::kable(subset(conditional,id %in% c("B","Unequal","G","W") &
+                      method %in% c("M1","M3","M4")),digits=3)
+```
+
+## Capacity and tipping points
+
+Recalculate the intercepts at each slope, holding the score and the marginal censoring targets fixed. Search for all sign changes on the original interval. In the inverse analysis q denotes selected versus unselected ascertainment among true deaths. Values from two thirds to 1.5 are illustrative assumptions, without a probability distribution.
+
+```{r dc9d-boundary}
+cap <- c(Cap10=.10,Main=ref$screening$target,Cap30=.30)
+rules <- vapply(cap,function(a) select_top(w[ord],a)[order(ord)],logical(nrow(v)))
+stopifnot(all(rules[,"Main"]==v$selected))
+expected <- function(b) {
+  r <- censor_rate(ifelse(f,b,-b)*S,f,v$time_cox,w)
+  a <- w*exp(-r*(v$time_cox/tau)^shape)
+  apply(rules,2,function(hit) gap_fun(a[D],hit[D],f[D]))
+}
+grid <- seq(0,G$gF,length.out=101)
+curve <- data.frame(b=grid,t(vapply(grid,expected,numeric(ncol(rules)))))
+bounds <- bind(lapply(names(cap),function(nm) {
+  a <- sa$refs[sa$refs$rule==nm,]
+  y <- curve[[nm]]
+  j <- which(head(y,-1)*tail(y,-1)<0)
+  roots <- c(grid[y==0],vapply(j,function(i)
+    uniroot(function(b) expected(b)[nm],grid[i+0:1],tol=1e-10)$root,numeric(1)))
+  stopifnot(length(roots)==1,abs(expected(roots)[nm])<1e-7,
+            abs(a$ref_pp-gap_fun(w[D],rules[D,nm],f[D]))<1e-8)
+  data.frame(rule=nm,capacity=cap[nm],achieved=a$capacity,reference=a$ref_pp,
+             forward=1/a$Rtip,inverse=a$Rtip,b=roots)
+}))
+stopifnot(abs(bounds$b[bounds$rule=="Main"]-
+                ext$boundary$b[ext$boundary$source=="NHANES"])<1e-7)
+q <- exp(seq(-log(1.5),log(1.5),length.out=301))
+tip <- sa$tip_ref$Rtip
+adj <- function(key,q) plogis(qlogis(ref$reference[[key]])-log(q))
+surface <- 100*outer(adj("sensitivity_Male",q),adj("sensitivity_Female",q),
+                     function(m,w) w-m)
+zero <- outer(q,q,function(m,w) tip*m-w)
+stopifnot(max(abs(adj("sensitivity_Male",q)-adj("sensitivity_Female",tip*q)))<1e-10,
+          all(surface*zero>= -1e-10),abs(surface[which.min(abs(q-1)),which.min(abs(q-1))]-base)<1e-8)
+knitr::kable(bounds,digits=5)
+```
+
+## Weight diagnostics
+
+Summaries refer to observed deaths. Compute quantiles within each draw before aggregating. The simulation uses censoring weights alone. In the cohort, ESS uses survey weights times IPCW. Reconstruct the low-censoring weights from the original draws. Verify the largest spline weight separately with the survival formula interface and its baseline hazard.
+
+```{r dc9d-weights}
+diag_rows <- function(x) bind(lapply(split(x,interaction(x$id,x$method,drop=TRUE)),function(d)
+  data.frame(id=d$id[1],method=d$method[1],draws=nrow(d),p99=median(d$p99),
+             med_max=median(d$peak),max_w=max(d$peak),essF=mean(d$essF),essM=mean(d$essM))))
+m <- subset(sim$raw,scenario %in% c("S1","S3b","S4") & method %in% c("M2","M3","M4"))
+stopifnot(all(m$valid))
+m$id <- paste(m$scenario,round(m$gap*100),sep="/")
+m$peak <- m$max_w
+sim_diag <- diag_rows(m)
+a <- subset(nh$raw,scenario %in% c("B","G","H") & method %in% c("M3","M4"))
+a$id <- a$scenario
+low <- subset(sa$nhanes$raw,id=="G10" & rule=="Main" & method=="M4")
+low <- low[order(low$rep_id),]
+lo_target <- subset(sa$nhanes$design,id=="G10")$target
+# Pass a different target explicitly for the low-severity design.
+r10 <- censor_rate(ifelse(f,G$gF,G$gM)*S,f,v$time_cox,w,target=lo_target)
+rebuild <- function(b) {
+  assign(".Random.seed",nh$streams[[b]],envir=.GlobalEnv)
+  C <- tau*(rexp(nrow(v))/r10)^(1/shape)
+  y <- pmin(C,v$time_cox)
+  j <- order(y)
+  L <- as.integer(C[j]<v$time_cox[j])
+  i <- which(D[j]&L==0)
+  ip <- cox_w(y[j],L,w[j],X[j,],i,1e-10)
+  c(p99=unname(quantile(ip,.99)),peak=max(ip))
+}
+lowW <- t(vapply(low$rep_id,rebuild,c(p99=0,peak=0)))
+stopifnot(max(abs(lowW[,2]-low$max_w))<1e-6)
+cohort_diag <- rbind(diag_rows(a),diag_rows(cbind(low,lowW)),
+                     diag_rows(subset(c9$raw,method!="M1")))
+nl <- subset(c9$raw,id=="NL" & method=="Spline")
+worst <- nl[which.max(nl$peak),]
+eta <- ifelse(f,G$gF,G$gM)*S+c9$settings$extra*f*pmax(S-1,0)
+rnl <- censor_rate(eta,f,v$time_cox,w)
+assign(".Random.seed",nh$streams[[worst$rep_id]],envir=.GlobalEnv)
+C <- tau*(rexp(nrow(v))/rnl)^(1/shape)
+time <- pmin(C,v$time_cox)
+loss <- as.integer(C<v$time_cox)
+fit <- coxph(Surv(time,loss)~f*splines::ns(S,df=3),weights=w,robust=FALSE,
+             ties="breslow",control=coxph.control(eps=1e-11,timefix=FALSE))
+origin <- data.frame(f=FALSE,S=0)
+lp0 <- unname(predict(fit,newdata=origin,type="lp",reference="sample"))
+bh <- basehaz(fit,newdata=origin)
+i <- which(D&!loss)
+ch <- c(0,bh$hazard)[1+findInterval(time[i],bh$time,left.open=TRUE)]
+ip <- exp(ch*exp(fit$linear.predictors[i]-lp0))
+audit <- c(draw=worst$rep_id,peak=max(ip),median_peak=median(nl$peak),
+           above100=sum(nl$peak>100),above1000=sum(nl$peak>1000),
+           min_essF=min(nl$essF),check_pp=gap_fun(ip*w[i],v$selected[i],f[i]))
+stopifnot(abs(max(ip)/worst$peak-1)<1e-5,abs(audit["check_pp"]-worst$pp)<1e-5)
+trunc <- subset(sa$nhanes$performance,rule=="Main" & id %in% c("G","H") &
+                  method %in% c("M4","P99","P95"))
+knitr::kable(sim_diag,digits=2)
+knitr::kable(cohort_diag,digits=2)
+knitr::kable(trunc[c("id","method","mean_pp","bias_pp","rmse_pp","rev_pct","essF","essM")],digits=3)
+print(audit)
+saveRDS(list(reference=ref$reference,flow=flow,conditional=conditional,precision=precision,
+             bootstrap=boot,settings=list(outer=outer_B,inner=inner_K,df=ref$settings$df),
+             bounds=bounds,curve=curve,q=q,surface=surface,tip=sa$tip_ref,sim_diag=sim_diag,
+             cohort_diag=cohort_diag,trunc=trunc,audit=audit,session=sessionInfo()),
+        file.path("derived","09D_robustness.rds"))
+```

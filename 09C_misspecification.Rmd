@@ -1,0 +1,206 @@
+---
+title: "9C. Censoring model misspecification"
+output:
+  html_document:
+    theme: null
+    mathjax: null
+---
+
+Place this file next to the derived directory. Run in a fresh session with survival and knitr installed. No predictor or screening rule is re-trained. All experiments use the original paired exponential variates. Override the default with options(dc.cores = 2L) before running on a small machine.
+
+## Cohort and censoring mechanisms
+
+```{r dc9c-input}
+knitr::opts_chunk$set(error=FALSE,cache=FALSE)
+library(survival)
+get9 <- function(id) readRDS(file.path("derived",paste0(id,".rds")))
+ref <- get9("04_reference")
+nh <- get9("08_nhanes_experiment")
+sa <- get9("09_sensitivity")
+ext <- get9("09B_plausibility")
+v <- ref$validation
+z <- get9("01_cohort")$cohort
+z <- z[match(v$SEQN,z$SEQN),]
+n <- nrow(v)
+w <- v$weight/mean(v$weight)
+F0 <- v$sex=="Female"
+D <- v$death_5y==1
+A <- v$selected
+t0 <- v$time_cox
+tau <- ref$horizon
+k <- nh$cfg$shape
+B <- length(nh$streams)
+refpp <- 100*unname(ref$reference["gap"])
+S <- (v$lp-nh$cfg$score_center)/nh$cfg$score_sd
+X <- cbind(sex=as.numeric(F0),score=S,interaction=S*F0)
+g <- subset(nh$design,scenario=="G")
+nl <- subset(sa$nhanes$design,id=="NL")
+extage <- ext$external
+age <- pmin(pmax(z$age,extage$age_range[1]),extage$age_range[2])-mean(extage$age_range)
+h <- F0*pmax(S-1,0)
+basis <- splines::ns(S,df=3)
+Xs <- cbind(sex=as.numeric(F0),basis,basis*F0)
+XA <- cbind(X,age)
+XH <- cbind(X,h)
+cut <- 24
+late <- .25
+stopifnot(identical(z$SEQN,v$SEQN),identical(ref$reference,ext$reference),
+          identical(ref$reference,nh$reference),B==nh$cfg$B,refpp>0,
+          g$pF==g$pM,g$pF==nl$target,cut>0,cut<tau,all(t0>0 & t0<=tau),
+          all(is.finite(age)),all(w>0),all(A==(v$risk_5y>=ref$screening$cutoff)))
+bind <- function(x) {d <- do.call(rbind,x); rownames(d) <- NULL; d}
+# Calibrate the probability of censoring before death or the horizon.
+cal <- function(haz,group=F0) {
+  a <- numeric(n)
+  for(j in split(seq_len(n),group)) {
+    loss <- function(a) weighted.mean(-expm1(-exp(a)*haz[j]),w[j])-g$pF
+    a[j] <- uniroot(loss,c(-20,8),tol=1e-12)$root
+    stopifnot(abs(loss(a[j[1]]))<1e-9)
+  }
+  exp(a)
+}
+H <- (t0/tau)^k
+u <- (cut/tau)^k
+lp <- S*ifelse(F0,g$gF,g$gM)
+rNL <- exp(lp+nl$extra*h)
+rNL <- rNL*cal(H*rNL)
+rW <- exp(log(extage$age_hr)*age+log(extage$female_hr)*F0)
+rW <- rW*cal(H*rW,rep(1,n))
+aTV <- cal(exp(lp)*pmin(H,u)+exp(late*lp)*pmax(H-u,0))
+r1 <- aTV*exp(lp)
+r2 <- aTV*exp(late*lp)
+```
+
+## Weighted estimation
+
+For the time-varying specification, fit separate sex-by-score models within each time interval. Multiply conditional survival through the first interval by conditional survival in the second interval among those at risk. All censoring survival estimates use the left limit at death.
+
+```{r dc9c-estimate}
+rsum <- function(x) rev(cumsum(rev(x)))
+km_w <- function(y, L, wt, strata, i) {
+  ans <- numeric(length(y))
+  for (j in split(seq_along(y), strata)) {
+    time <- y[j]
+    bin <- cumsum(c(TRUE, diff(time) != 0))
+    first <- !duplicated(time)
+    risk <- rsum(wt[j])[first]
+    loss <- as.vector(rowsum(wt[j]*L[j], bin, reorder = FALSE))
+    ans[j] <- c(1, cumprod(1 - loss/risk))[bin]
+  }
+  1/ans[i]
+}
+cox_w <- function(y, L, wt, x, i, eps) {
+  once <- function(eps) coxph.fit(x, cbind(y,L), strata = NULL, offset = NULL, init = NULL,
+                   control = coxph.control(iter.max=45L, eps = eps, toler.chol = min(1e-12,eps/10)),
+                   weights = wt, method = "breslow", rownames = NULL, resid = FALSE)
+  fit <- tryCatch(once(eps),warning=function(e) NULL)
+  if(is.null(fit)) fit <- once(1e-13)
+  stopifnot(all(is.finite(fit$coefficients)))
+  rr <- exp(fit$linear.predictors)
+  first <- match(y, y)
+  risk <- rsum(wt*rr)
+  H <- c(0, cumsum(wt*L/risk[first]))[first[i]]
+  exp(H*rr[i])
+}
+estimate <- function(C,id,b) {
+  j <- order(pmin(C,t0))
+  y <- pmin(C,t0)[j]
+  L <- as.integer(C[j]<t0[j])
+  wt <- w[j]
+  f <- F0[j]
+  a <- A[j]
+  i <- which(D[j]&L==0)
+  fit <- function(x) cox_w(y,L,wt,x[j,,drop=FALSE],i,1e-10)
+  W <- cbind(M1=1,M2=km_w(y,L,wt,f,i),M3=km_w(y,L,wt,f+2*a,i),M4=fit(X))
+  if(id=="W") W <- cbind(W,Age=fit(XA))
+  if(id!="W") W <- cbind(W,Spline=fit(Xs))
+  if(id=="NL") W <- cbind(W,Hinge=fit(XH))
+  if(id=="TV") {
+    early <- cox_w(pmin(y,cut),L*(y<=cut),wt,X[j,],i,1e-10)
+    risk <- which(y>cut)
+    after <- y[i]>cut
+    early[after] <- early[after]*cox_w(y[risk]-cut,L[risk],wt[risk],
+                                      X[j[risk],],match(i[after],risk),1e-10)
+    W <- cbind(W,Period=early)
+  }
+  stopifnot(all(is.finite(W)),all(W>=1-1e-9))
+  both <- W*wt[i]
+  stats <- function(g) {
+    p <- both[g,,drop=FALSE]
+    tot <- colSums(p)
+    list(se=colSums(p*a[i[g]])/tot,ess=tot^2/colSums(p^2))
+  }
+  Fg <- stats(f[i])
+  Mg <- stats(!f[i])
+  data.frame(id,rep_id=b,method=colnames(W),seF=Fg$se,seM=Mg$se,
+             pp=100*(Fg$se-Mg$se),cenF=weighted.mean(L[f],wt[f]),
+             cenM=weighted.mean(L[!f],wt[!f]),essF=Fg$ess,essM=Mg$ess,
+             p99=apply(W,2,quantile,.99),peak=apply(W,2,max),
+             combined=apply(both,2,max),row.names=NULL)
+}
+draw <- function(b) {
+  assign(".Random.seed",nh$streams[[b]],envir=.GlobalEnv)
+  E <- rexp(n)
+  tv <- ifelse(E<=r1*u,E/r1,u+(E-r1*u)/r2)
+  Ct <- tau*tv^(1/k)
+  stopifnot(all((Ct<t0)==(E < r1*pmin(H,u)+r2*pmax(H-u,0))))
+  bind(list(estimate(tau*(E/rNL)^(1/k),"NL",b),
+            estimate(tau*(E/rW)^(1/k),"W",b),estimate(Ct,"TV",b)))
+}
+cores <- if(.Platform$OS.type=="windows") 1L else
+  getOption("dc.cores",max(1L,min(6L,parallel::detectCores()-1L),na.rm=TRUE))
+run <- function() {
+  old <- RNGkind()
+  on.exit(do.call(RNGkind,as.list(old)))
+  ans <- parallel::mclapply(seq_len(B),function(b)
+    tryCatch(withCallingHandlers(draw(b),warning=function(e) stop(conditionMessage(e))),
+             error=function(e) paste("Draw",b,conditionMessage(e))),
+    mc.cores=cores,mc.set.seed=FALSE)
+  failed <- !vapply(ans,is.data.frame,logical(1))
+  if(any(failed)) stop(ans[failed][[1]])
+  bind(ans)
+}
+raw <- run()
+```
+
+## Paired checks and precision
+
+Negative means below zero relative to the positive reference. The paired contrasts compare each method with the linear score model on the same draw. P99 and peak summarize the censoring weights before survey weighting. Effective sample sizes use combined weights among observed deaths.
+
+```{r dc9c-report}
+check <- function(id,existing) {
+  d <- raw[raw$id==id & raw$method %in% unique(existing$method),]
+  old <- existing[existing$method %in% unique(d$method),]
+  q <- merge(d,old,by=c("method","rep_id"))
+  stopifnot(nrow(q)==nrow(d),nrow(d)==nrow(old),nrow(d)>=B*3)
+  max(abs(c(q$seF.x-q$seF.y,q$seM.x-q$seM.y)))
+}
+replay <- c(NL=check("NL",subset(sa$nhanes$raw,id=="NL" & rule=="Main")),
+            W=check("W",subset(ext$raw,id=="W")))
+stopifnot(max(replay)<1e-7,!anyDuplicated(raw[c("id","rep_id","method")]),
+          all(is.finite(raw$pp)),nrow(raw)==B*17)
+mc <- function(x) sd(x)/sqrt(length(x))
+keys <- unique(raw[c("id","method")])
+perf <- bind(lapply(seq_len(nrow(keys)),function(i) {
+  d <- raw[raw$id==keys$id[i]&raw$method==keys$method[i],]
+  anchor <- raw[raw$id==keys$id[i]&raw$method=="M4",]
+  stopifnot(identical(d$rep_id,seq_len(B)),identical(d$rep_id,anchor$rep_id))
+  diff <- d$pp-anchor$pp
+  err <- d$pp-refpp
+  data.frame(keys[i,],B,cenF=mean(d$cenF),cenM=mean(d$cenM),
+             mean_pp=mean(d$pp),bias=mean(err),mcse=mc(err),rmse=sqrt(mean(err^2)),
+             neg=100*mean(d$pp<0),neg_mc=100*mc(d$pp<0),
+             delta=mean(diff),delta_mc=mc(diff),p99=median(d$p99),
+             med_max=median(d$peak),max_w=max(d$peak),max_comb=max(d$combined),
+             essF=mean(d$essF),essM=mean(d$essM))
+}))
+stopifnot(all(abs(subset(perf,id!="W")$cenF-g$pF)<.005),
+          all(abs(subset(perf,id!="W")$cenM-g$pM)<.005))
+knitr::kable(perf[,1:13],digits=4)
+knitr::kable(perf[,c(1:2,14:ncol(perf))],digits=3)
+print(replay)
+saveRDS(list(reference=ref$reference,performance=perf,raw=raw,replay=replay,
+             settings=list(cut=cut,late=late,shape=k,knots=attr(basis,"knots"),
+                           target=g$pF,extra=nl$extra,B=B),session=sessionInfo()),
+        file.path("derived","09C_misspecification.rds"))
+```
